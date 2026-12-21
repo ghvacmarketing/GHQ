@@ -117,7 +117,7 @@ export interface CrmInvoiceEmailOptions {
  *  sender): the sending user's own connection when they have one, otherwise
  *  any connected account — owner/admin first — so automated sends (agreement
  *  renewals) work too. */
-async function pickGmailSender(preferredUserId?: string, preferredEmail?: string): Promise<CrmUser | null> {
+export async function pickGmailSender(preferredUserId?: string, preferredEmail?: string): Promise<CrmUser | null> {
   if (!isGmailOAuthConfigured()) return null;
   const connected = await db.select().from(crmUsers).where(isNotNull(crmUsers.gmailRefreshTokenEnc));
   if (connected.length === 0) return null;

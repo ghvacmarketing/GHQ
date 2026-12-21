@@ -185,7 +185,7 @@ export default function CrmEsignEditor() {
   });
 
   const [sendOpen, setSendOpen] = useState(false);
-  const [sendResults, setSendResults] = useState<Array<{ email: string; emailed: boolean; url: string; emailError?: string }> | null>(null);
+  const [sendResults, setSendResults] = useState<Array<{ email: string; emailed: boolean; url: string; emailError?: string; from?: string }> | null>(null);
 
   const sendDoc = useMutation({
     mutationFn: async () => {
@@ -213,10 +213,10 @@ export default function CrmEsignEditor() {
       const res = await apiRequest("POST", `/api/crm/signature-documents/${docId}/recipients/${recipientId}/resend`, {});
       return res.json();
     },
-    onSuccess: (data: { emailed: boolean; emailError?: string }) => {
+    onSuccess: (data: { emailed: boolean; emailError?: string; from?: string }) => {
       queryClient.invalidateQueries({ queryKey: ["/api/crm/signature-documents", docId] });
       if (data.emailed) {
-        toast({ title: "Signing email sent" });
+        toast({ title: "Signing email sent", description: data.from ? `Sent from ${data.from}` : undefined });
       } else {
         toast({ title: "Email not sent", description: data.emailError || "Copy the signing link and share it manually.", variant: "destructive" });
       }
@@ -639,7 +639,7 @@ export default function CrmEsignEditor() {
                     <div className="truncate font-medium">{r.email}</div>
                     <div className="text-xs flex items-center gap-1">
                       {r.emailed
-                        ? <span className="text-muted-foreground flex items-center gap-1"><CheckCircle2 className="h-3 w-3 text-green-600" /> Emailed</span>
+                        ? <span className="text-muted-foreground flex items-center gap-1"><CheckCircle2 className="h-3 w-3 text-green-600" /> Emailed{r.from ? ` from ${r.from}` : ""}</span>
                         : <span className="text-red-600">Email not sent — {r.emailError || "share link manually"}</span>}
                     </div>
                   </div>
