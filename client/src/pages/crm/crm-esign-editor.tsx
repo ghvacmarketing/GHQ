@@ -185,7 +185,7 @@ export default function CrmEsignEditor() {
   });
 
   const [sendOpen, setSendOpen] = useState(false);
-  const [sendResults, setSendResults] = useState<Array<{ email: string; emailed: boolean; url: string }> | null>(null);
+  const [sendResults, setSendResults] = useState<Array<{ email: string; emailed: boolean; url: string; emailError?: string }> | null>(null);
 
   const sendDoc = useMutation({
     mutationFn: async () => {
@@ -199,13 +199,29 @@ export default function CrmEsignEditor() {
       const res = await apiRequest("POST", `/api/crm/signature-documents/${docId}/send`, {});
       return res.json();
     },
-    onSuccess: (data: { recipients: Array<{ email: string; emailed: boolean; url: string }> }) => {
+    onSuccess: (data: { recipients: Array<{ email: string; emailed: boolean; url: string; emailError?: string }> }) => {
       queryClient.invalidateQueries({ queryKey: ["/api/crm/signature-documents", docId] });
       queryClient.invalidateQueries({ queryKey: ["/api/crm/signature-documents"] });
       setSendResults(data.recipients);
       setDirty(false);
     },
     onError: (e: Error) => toast({ title: "Could not send", description: e.message, variant: "destructive" }),
+  });
+
+  const resendEmail = useMutation({
+    mutationFn: async (recipientId: string) => {
+      const res = await apiRequest("POST", `/api/crm/signature-documents/${docId}/recipients/${recipientId}/resend`, {});
+      return res.json();
+    },
+    onSuccess: (data: { emailed: boolean; emailError?: string }) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/crm/signature-documents", docId] });
+      if (data.emailed) {
+        toast({ title: "Signing email sent" });
+      } else {
+        toast({ title: "Email not sent", description: data.emailError || "Copy the signing link and share it manually.", variant: "destructive" });
+      }
+    },
+    onError: (e: Error) => toast({ title: "Could not resend", description: e.message, variant: "destructive" }),
   });
 
   // ---- Field placement / drag ----
@@ -385,6 +401,30 @@ export default function CrmEsignEditor() {
                         />
                         {fieldsByRecipient.get(r.id) || 0} field{(fieldsByRecipient.get(r.id) || 0) === 1 ? "" : "s"}
                       </div>
+                      {!isDraft && r.token && (
+                        <div className="mt-2 flex items-center gap-1.5 pl-[42px]">
+                          <Button
+                            size="sm" variant="outline" className="h-7 px-2 text-[11px]"
+                            onClick={(e) => { e.stopPropagation(); copyLink(`${window.location.origin}/sign/${r.token}`); }}
+                            data-testid={`button-copy-signing-link-${r.id}`}
+                          >
+                            <Copy className="mr-1 h-3 w-3" /> Copy link
+                          </Button>
+                          {r.status !== "signed" && doc.status !== "completed" && (
+                            <Button
+                              size="sm" variant="outline" className="h-7 px-2 text-[11px]"
+                              disabled={resendEmail.isPending}
+                              onClick={(e) => { e.stopPropagation(); resendEmail.mutate(r.id); }}
+                              data-testid={`button-resend-email-${r.id}`}
+                            >
+                              {resendEmail.isPending && resendEmail.variables === r.id
+                                ? <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                                : <Send className="mr-1 h-3 w-3" />}
+                              Resend
+                            </Button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -584,7 +624,9 @@ export default function CrmEsignEditor() {
             <DialogTitle>{sendResults ? "Document sent" : "Send for signing"}</DialogTitle>
             <DialogDescription>
               {sendResults
-                ? "Recipients have been emailed a secure signing link. You can also copy links below."
+                ? (sendResults.every((r) => r.emailed)
+                    ? "Recipients have been emailed a secure signing link. You can also copy links below."
+                    : "Some signing emails could not be sent. Copy those links below and share them manually — they also stay available under Recipients on this page.")
                 : `This will email signing links to ${doc.recipients.length} recipient(s). The document will be locked from further edits.`}
             </DialogDescription>
           </DialogHeader>
@@ -595,8 +637,10 @@ export default function CrmEsignEditor() {
                 <div key={r.email} className="flex items-center justify-between gap-2 rounded-md border p-2 text-sm">
                   <div className="min-w-0">
                     <div className="truncate font-medium">{r.email}</div>
-                    <div className="text-xs text-muted-foreground flex items-center gap-1">
-                      {r.emailed ? <><CheckCircle2 className="h-3 w-3 text-green-600" /> Emailed</> : "Email not sent — share link manually"}
+                    <div className="text-xs flex items-center gap-1">
+                      {r.emailed
+                        ? <span className="text-muted-foreground flex items-center gap-1"><CheckCircle2 className="h-3 w-3 text-green-600" /> Emailed</span>
+                        : <span className="text-red-600">Email not sent — {r.emailError || "share link manually"}</span>}
                     </div>
                   </div>
                   <Button size="sm" variant="outline" onClick={() => copyLink(r.url)} data-testid={`button-copy-link-${r.email}`}>

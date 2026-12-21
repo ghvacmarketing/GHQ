@@ -30,11 +30,14 @@ async function sendSigningEmail(opts: {
   documentTitle: string;
   message?: string | null;
   url: string;
-}): Promise<boolean> {
+}): Promise<{ ok: boolean; error?: string }> {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
     console.warn("[esign] RESEND_API_KEY not set - skipping email, link must be shared manually");
-    return false;
+    return { ok: false, error: "Email service is not configured (RESEND_API_KEY missing)" };
+  }
+  if (!opts.to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(opts.to.trim())) {
+    return { ok: false, error: `"${opts.to}" is not a valid email address` };
   }
   // Must be on a Resend-verified domain. ghvacinc.com is the verified domain used
   // by the working quote/invoice emails; quotes@ghvac.work is NOT verified and is rejected.
@@ -68,12 +71,12 @@ async function sendSigningEmail(opts: {
     });
     if (error) {
       console.error("[esign] Resend error:", error);
-      return false;
+      return { ok: false, error: (error as any)?.message || "Email provider rejected the message" };
     }
-    return true;
+    return { ok: true };
   } catch (err) {
     console.error("[esign] email send failed:", err);
-    return false;
+    return { ok: false, error: err instanceof Error ? err.message : "Email send failed" };
   }
 }
 
@@ -391,11 +394,11 @@ export function registerEsignRoutes(app: Express): void {
         return res.status(400).json({ message: `Each recipient needs at least one field. Missing: ${missing.map((m) => m.name).join(", ")}` });
       }
 
-      const results: Array<{ recipientId: string; email: string; emailed: boolean; url: string }> = [];
+      const results: Array<{ recipientId: string; email: string; emailed: boolean; url: string; emailError?: string }> = [];
       for (const r of recipients) {
         const token = r.token || nanoid(36);
         const url = signingUrl(req, token);
-        const emailed = await sendSigningEmail({
+        const emailResult = await sendSigningEmail({
           to: r.email,
           recipientName: r.name,
           documentTitle: doc.title,
@@ -403,13 +406,47 @@ export function registerEsignRoutes(app: Express): void {
           url,
         });
         await storage.updateSignatureRecipient(r.id, { token, status: "sent" });
-        results.push({ recipientId: r.id, email: r.email, emailed, url });
+        results.push({ recipientId: r.id, email: r.email, emailed: emailResult.ok, url, emailError: emailResult.error });
       }
       await storage.updateSignatureDocument(doc.id, { status: "sent", sentAt: new Date() });
       res.json({ success: true, recipients: results });
     } catch (err) {
       console.error("[esign] send error:", err);
       res.status(500).json({ message: "Failed to send document" });
+    }
+  });
+
+  // Resend the signing email to one recipient (reuses their link; never resets a viewed/signed status)
+  app.post("/api/crm/signature-documents/:id/recipients/:recipientId/resend", requireCrmAuth, async (req, res) => {
+    try {
+      const doc = await storage.getSignatureDocument(req.params.id);
+      if (!doc) return res.status(404).json({ message: "Not found" });
+      if (doc.status === "draft") return res.status(400).json({ message: "Send the document first" });
+      if (doc.status === "completed") return res.status(400).json({ message: "Document already completed" });
+      const recipients = await storage.getSignatureRecipients(doc.id);
+      const recipient = recipients.find((r) => r.id === req.params.recipientId);
+      if (!recipient) return res.status(404).json({ message: "Recipient not found" });
+      if (recipient.status === "signed") return res.status(400).json({ message: "This recipient has already signed" });
+
+      const token = recipient.token || nanoid(36);
+      const url = signingUrl(req, token);
+      const emailResult = await sendSigningEmail({
+        to: recipient.email,
+        recipientName: recipient.name,
+        documentTitle: doc.title,
+        message: doc.message,
+        url,
+      });
+      if (!recipient.token) {
+        await storage.updateSignatureRecipient(recipient.id, { token });
+      }
+      if (recipient.status === "pending") {
+        await storage.updateSignatureRecipient(recipient.id, { status: "sent" });
+      }
+      res.json({ success: true, emailed: emailResult.ok, url, emailError: emailResult.error });
+    } catch (err) {
+      console.error("[esign] resend error:", err);
+      res.status(500).json({ message: "Failed to resend email" });
     }
   });
 

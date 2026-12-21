@@ -9440,11 +9440,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Check crmCustomers table first (primary source)
       const [existingCrmCustomer] = await db.select().from(crmCustomers).where(eq(crmCustomers.id, customerId));
       if (existingCrmCustomer) {
-        // Check if converting to prospect and already a prospect
-        if (customerStatus === "prospect" && existingCrmCustomer.customerStatus === "prospect") {
-          return res.status(400).json({ message: "This customer is already in the lead funnel" });
-        }
-
         const updateData: any = {};
         
         // Only update name if provided
@@ -9484,11 +9479,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Fall back to legacy customers table
       const [existingLegacy] = await db.select().from(customers).where(eq(customers.id, customerId));
       if (existingLegacy) {
-        // Check if converting to prospect and already a prospect
-        if (customerStatus === "prospect" && existingLegacy.customerStatus === "prospect") {
-          return res.status(400).json({ message: "This customer is already in the lead funnel" });
-        }
-
         const updateData: any = {};
         
         // Only update displayName if provided
@@ -11714,6 +11704,36 @@ export async function registerRoutes(app: Express): Promise<Server> {
               isRead: false,
             });
           }
+        }
+      }
+
+      // Task comments: also notify the task's creator and assignee, so a
+      // thread on a task reaches the people it belongs to. Skip the author
+      // and anyone already notified by an @-mention above.
+      if (entityType === "task") {
+        try {
+          const task = await storage.getTaskById(entityId);
+          if (task) {
+            const alreadyNotified = new Set(mentionedUserIds);
+            const targets = Array.from(new Set(
+              [task.createdByUserId, task.assignedToUserId]
+                .filter((uid): uid is string => !!uid && uid !== currentUser.id && !alreadyNotified.has(uid))
+            ));
+            for (const userId of targets) {
+              await db.insert(crmNotifications).values({
+                userId,
+                type: "comment",
+                title: `${currentUser.name} commented on "${(task.title || "a task").substring(0, 60)}"`,
+                preview: resolvedPreview,
+                entityType: "task",
+                entityId,
+                actorId: currentUser.id,
+                isRead: false,
+              });
+            }
+          }
+        } catch (notifyErr) {
+          console.error("Error notifying task watchers of comment:", notifyErr);
         }
       }
 

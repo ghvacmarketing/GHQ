@@ -29,7 +29,7 @@ import { useUpload } from "@/hooks/use-upload";
 import { IndustrialTabs } from "@/components/crm/industrial-tabs";
 import {
   PenLine, Plus, FileText, Loader2, Trash2, Upload, CheckCircle2, Send,
-  Download, FileUp, Search, Filter,
+  Download, FileUp, Search, Filter, Link2,
 } from "lucide-react";
 import { format } from "date-fns";
 import type { CrmUser, SignatureDocument } from "@shared/schema";
@@ -74,6 +74,34 @@ export default function CrmEsign() {
   const [message, setMessage] = useState("");
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [copyingLinkId, setCopyingLinkId] = useState<string | null>(null);
+
+  // Copy a sent document's signing link without opening it. With several
+  // recipients the links differ per person, so we open the editor instead.
+  const copySigningLink = async (docId: string) => {
+    setCopyingLinkId(docId);
+    try {
+      const res = await apiRequest("GET", `/api/crm/signature-documents/${docId}`);
+      const detail = await res.json();
+      const recipients = ((detail.recipients || []) as Array<{ token?: string | null; status: string; email: string }>).filter((r) => r.token);
+      if (recipients.length === 0) {
+        toast({ title: "No signing links yet", description: "Send the document first.", variant: "destructive" });
+        return;
+      }
+      if (recipients.length > 1) {
+        navigate(`/crm/esign/${docId}`);
+        toast({ title: "Multiple recipients", description: "Copy each person's signing link from the Recipients panel." });
+        return;
+      }
+      const target = recipients[0];
+      await navigator.clipboard?.writeText(`${window.location.origin}/sign/${target.token}`);
+      toast({ title: "Signing link copied", description: target.email });
+    } catch {
+      toast({ title: "Could not get signing link", variant: "destructive" });
+    } finally {
+      setCopyingLinkId(null);
+    }
+  };
   const [search, setSearch] = useState("");
   const [view, setView] = useState<"overview" | "list">("list");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -455,6 +483,16 @@ export default function CrmEsign() {
                         </TableCell>
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1">
+                            {doc.status === "sent" && (
+                              <Button
+                                variant="ghost" size="icon" className="shrink-0 text-muted-foreground hover:text-slate-900"
+                                title="Copy signing link"
+                                onClick={(e) => { e.stopPropagation(); copySigningLink(doc.id); }}
+                                data-testid={`button-copy-link-${doc.id}`}
+                              >
+                                {copyingLinkId === doc.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
+                              </Button>
+                            )}
                             {doc.status === "completed" && doc.signedObjectPath && (
                               <Button
                                 variant="ghost" size="icon" className="shrink-0 text-muted-foreground hover:text-slate-900"

@@ -140,8 +140,14 @@ export function registerInstallPlannerRoutes(app: Express): void {
       const b = req.body || {};
       const updates: Record<string, any> = { updatedAt: new Date() };
       if (b.title !== undefined) updates.title = String(b.title).slice(0, 200);
-      if (b.startDate !== undefined && DATE_RE.test(b.startDate)) updates.startDate = b.startDate;
-      if (b.endDate !== undefined && DATE_RE.test(b.endDate)) updates.endDate = b.endDate;
+      if (b.startDate !== undefined) {
+        if (!DATE_RE.test(String(b.startDate))) return res.status(400).json({ message: "Invalid start date" });
+        updates.startDate = b.startDate;
+      }
+      if (b.endDate !== undefined) {
+        if (!DATE_RE.test(String(b.endDate))) return res.status(400).json({ message: "Invalid end date" });
+        updates.endDate = b.endDate;
+      }
       if (b.customerId !== undefined) updates.customerId = b.customerId || null;
       if (b.quoteId !== undefined) updates.quoteId = b.quoteId || null;
       if (b.crewId !== undefined) updates.crewId = b.crewId || null;
@@ -153,8 +159,16 @@ export function registerInstallPlannerRoutes(app: Express): void {
       if (b.status === "lost") { updates.status = "lost"; updates.lostAt = new Date(); }
       if (b.status === "tentative") { updates.status = "tentative"; updates.lostAt = null; }
 
-      if (updates.startDate && updates.endDate && updates.endDate < updates.startDate) {
-        return res.status(400).json({ message: "End date can't be before the start date" });
+      // Validate the FINAL range even when only one date was sent — merging a
+      // lone new date with the stored other half can still invert the range.
+      if (updates.startDate || updates.endDate) {
+        const [existing] = await db.select().from(installPlanBlocks).where(eq(installPlanBlocks.id, req.params.id));
+        if (!existing) return res.status(404).json({ message: "Not found" });
+        const start = updates.startDate || existing.startDate;
+        const end = updates.endDate || existing.endDate;
+        if (end < start) {
+          return res.status(400).json({ message: "End date can't be before the start date" });
+        }
       }
       const [row] = await db.update(installPlanBlocks).set(updates).where(eq(installPlanBlocks.id, req.params.id)).returning();
       if (!row) return res.status(404).json({ message: "Not found" });
