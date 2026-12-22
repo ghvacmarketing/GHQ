@@ -15,6 +15,7 @@ import { isDiscountLineItem, summarizeOptionItems } from "@/components/quote-pre
 import { surchargeFor, surchargeLabel, type PaymentMethod } from "@shared/payment-fees";
 import { centsToMoney } from "@shared/payment-status";
 import { PaymentStatusPanel } from "@/components/payments/payment-status-panel";
+import { ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
 import { payEndpoints, usePayment } from "@/lib/payments";
 import type { CrmQuote, CrmQuoteLineItem } from "@shared/schema";
 import ghvacLogo from "@assets/ghvac-logo.png";
@@ -1008,6 +1009,17 @@ export default function PublicQuoteView() {
             {/* Deposit Payment Section for Install Quotes - REQUIRED before accepting */}
             {isInstallQuote && agreedToTerms && !depositSettled && (
               <div className="border-t border-slate-200 pt-4 space-y-4">
+                {pay.state === "off" ? (
+                  <div
+                    className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center"
+                    data-testid="notice-online-payments-off"
+                  >
+                    <h4 className="font-semibold text-amber-800 mb-2">{depositPercentage}% Deposit Required</h4>
+                    <p className="text-sm text-amber-700">
+                      A {depositPercentage}% deposit is required to accept this quote. {ONLINE_PAYMENTS_OFF_MESSAGE}
+                    </p>
+                  </div>
+                ) : (
                 <PaymentStatusPanel
                   pay={pay}
                   renderPayButtons={({ status, opening, disabled }) => (
@@ -1078,6 +1090,7 @@ export default function PublicQuoteView() {
                     </div>
                   )}
                 />
+                )}
 
                 {financingData?.financingLink && (pay.state === "payable" || pay.state === "checkout_open" || pay.state === "off") && (
                   <div className="text-center">
