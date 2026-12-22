@@ -103,6 +103,7 @@ import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_STAFF_MESSAGE } from "@sha
 import { format } from "date-fns";
 import type { CrmUser, CrmQuote, CrmQuoteLineItem, QuoteEmailLog, CrmItem } from "@shared/schema";
 import { PaymentLinkButton } from "@/components/stripe-payment-link-button";
+import { StaffPaymentStatus, confirmStaffPayment, staffPayKey, staffTakePayment } from "@/components/payments/staff-payment";
 import { Checkbox } from "@/components/ui/checkbox";
 import RichTextEditor, { RichTextDisplay } from "@/components/rich-text-editor";
 import ghvacLogo from "@assets/ghvac-logo.png";
@@ -1444,38 +1445,16 @@ export default function CrmQuoteDetail() {
         toast({ title: "Online payments are off", description: ONLINE_PAYMENTS_OFF_STAFF_MESSAGE, variant: "destructive" });
         return;
       }
-      // Generate payment link and redirect to Stripe
+      // Open the single-use deposit checkout. The server refuses if the
+      // deposit is already paid or a bank transfer is still clearing.
       setIsGeneratingPaymentLink(true);
       try {
-        const response = await fetch(`/api/stripe/quote/${quoteId}/payment-link`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify({
-            selectedOption: presentationSelectedOption,
-            signatureImage: presentationSignature,
-            signerName: presentationName.trim(),
-          }),
+        const reply = await staffTakePayment("quote", quoteId!, {
+          selectedOption: presentationSelectedOption,
+          signatureImage: presentationSignature,
+          signerName: presentationName.trim(),
         });
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data.error || "Failed to create payment link");
-        }
-
-        if (data.paymentLinkUrl) {
-          // Open Stripe payment page in new tab
-          window.open(data.paymentLinkUrl, '_blank');
-          toast({ 
-            title: "Payment link opened", 
-            description: "A new tab has been opened for the customer to complete the deposit payment." 
-          });
-        }
-      } catch (error: any) {
-        toast({ 
-          title: "Payment Error", 
-          description: error.message || "Failed to generate payment link", 
-          variant: "destructive" 
-        });
+        if (reply) queryClient.invalidateQueries({ queryKey: staffPayKey("quote", quoteId) });
       } finally {
         setIsGeneratingPaymentLink(false);
       }
@@ -2029,33 +2008,27 @@ export default function CrmQuoteDetail() {
     if (!quote) return;
     setIsVerifyingDeposit(true);
     try {
-      const res = await fetch(`/api/stripe/quote/${quote.id}/verify-deposit`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-      });
-      const result = await res.json();
-      if (result.success) {
-        toast({
-          title: "Deposit Verified",
-          description: result.alreadyPaid 
-            ? "Deposit was already recorded."
-            : `Deposit of $${result.depositAmount?.toFixed(2)} has been verified and recorded.`,
-        });
-        queryClient.invalidateQueries({ queryKey: ["/api/crm/quotes", quoteId] });
+      const next = await confirmStaffPayment("quote", quote.id);
+      queryClient.setQueryData(staffPayKey("quote", quote.id), next);
+      queryClient.invalidateQueries({ queryKey: ["/api/crm/quotes", quoteId] });
+      const state = next.status.state;
+      if (state === "paid") {
+        toast({ title: "Deposit received", description: "The deposit is recorded on this quote." });
+      } else if (state === "processing") {
+        toast({ title: "Bank transfer processing", description: "The customer paid by bank transfer. It clears in 3 to 5 business days. Do not collect again." });
+      } else if (state === "checkout_open") {
+        toast({ title: "Not paid yet", description: "The customer's checkout is open, but nothing has been paid." });
+      } else if (state === "confirming") {
+        toast({ title: "Still confirming", description: "GHQ is confirming a payment with the processor and will keep checking." });
       } else {
-        toast({
-          variant: "destructive",
-          title: "No Deposit Found",
-          description: result.message || "No successful payment found for this quote.",
-        });
+        toast({ variant: "destructive", title: "No Deposit Found", description: "No online deposit payment was found for this quote." });
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error verifying deposit:", err);
       toast({
         variant: "destructive",
         title: "Verification Error",
-        description: "Failed to verify deposit. Please try again.",
+        description: err?.message || "Failed to verify deposit. Please try again.",
       });
     } finally {
       setIsVerifyingDeposit(false);
@@ -3067,8 +3040,18 @@ export default function CrmQuoteDetail() {
                 customerPhone={quote.customer?.phone || quote.customerPhone}
               />
               
-              {/* Verify Deposit button - for install quotes with payment link */}
-              {quote.stripePaymentLinkId && !quote.depositPaidAt && (
+              {/* Online deposit in flight (checkout open, confirming, bank transfer) */}
+              {!quote.depositPaidAt && (
+                <StaffPaymentStatus
+                  kind="quote"
+                  id={quote.id}
+                  compact
+                  enabled={["custom_install", "proposal", "custom_service"].includes(quote.quoteType?.toLowerCase() || "")}
+                />
+              )}
+
+              {/* Check Deposit button - for install quotes that have had a pay page or link */}
+              {["custom_install", "proposal", "custom_service"].includes(quote.quoteType?.toLowerCase() || "") && !quote.depositPaidAt && (
                 <Button
                   onClick={handleVerifyDeposit}
                   size="sm"
@@ -3082,7 +3065,7 @@ export default function CrmQuoteDetail() {
                   ) : (
                     <CheckCircle className="h-4 w-4 mr-2" />
                   )}
-                  Verify Deposit
+                  Check Deposit
                 </Button>
               )}
               

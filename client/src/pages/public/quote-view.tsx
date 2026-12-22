@@ -13,7 +13,9 @@ import { sanitizeHtml } from "@/lib/sanitize-html";
 import { CheckCircle2, FileText, AlertCircle, Loader2, CreditCard, ExternalLink, Landmark, Tag } from "lucide-react";
 import { isDiscountLineItem, summarizeOptionItems } from "@/components/quote-presentation";
 import { surchargeFor, surchargeLabel, type PaymentMethod } from "@shared/payment-fees";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { centsToMoney } from "@shared/payment-status";
+import { PaymentStatusPanel } from "@/components/payments/payment-status-panel";
+import { payEndpoints, usePayment } from "@/lib/payments";
 import type { CrmQuote, CrmQuoteLineItem } from "@shared/schema";
 import ghvacLogo from "@assets/ghvac-logo.png";
 
@@ -438,12 +440,8 @@ export default function PublicQuoteView() {
   const [isAccepted, setIsAccepted] = useState(false);
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("card");
-  const [paymentLinkLoading, setPaymentLinkLoading] = useState(false);
-  const [depositAmount, setDepositAmount] = useState<number>(0);
-  const [depositPaidAt, setDepositPaidAt] = useState<Date | null>(null);
-  const [depositVerifying, setDepositVerifying] = useState(false);
 
-  const { data, isLoading, error } = useQuery<PublicQuoteData>({
+  const { data, isLoading, error, refetch } = useQuery<PublicQuoteData>({
     queryKey: ["/api/public/quotes", token],
     queryFn: async () => {
       const response = await fetch(`/api/public/quotes/${token}`);
@@ -500,122 +498,38 @@ export default function PublicQuoteView() {
   const quoteTypeNormalized = quote?.quoteType?.toLowerCase().replace(/\s+/g, '_') || "";
   const isInstallQuote = ["custom_install", "proposal", "custom_service"].includes(quoteTypeNormalized);
   
-  // Check if quote already has deposit paid when loaded
-  useEffect(() => {
-    if (quote?.depositPaidAt) {
-      setDepositPaidAt(new Date(quote.depositPaidAt));
-      if (quote.depositAmount) {
-        setDepositAmount(parseFloat(quote.depositAmount));
-      }
-    }
-  }, [quote?.depositPaidAt, quote?.depositAmount]);
+  // Deposit payment state comes from the server (client/src/lib/payments.ts):
+  // paid, bank transfer processing, checkout open, or payable. The page never
+  // infers it from the web address, and it shows Pay only while the server
+  // says a checkout may be started or resumed.
+  const pay = usePayment(token && isInstallQuote ? payEndpoints.quote(token) : null, {
+    enabled: !!token && isInstallQuote,
+    selectedOption,
+    // Paid: the quote is now accepted, so reload it into the accepted view.
+    onSettled: () => void refetch(),
+  });
+  const depositSettled =
+    pay.state === "paid" || pay.state === "processing" || pay.state === "confirming" || pay.returning;
 
-  // Track if we've already attempted verification to prevent infinite loops
-  const [verificationAttempted, setVerificationAttempted] = useState(false);
-  
-  // Verify deposit payment - runs ONLY on redirect from Stripe with payment=success
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const paymentSuccess = params.get('payment');
-    
-    // Only verify if explicitly redirected from Stripe with success parameter
-    // AND we haven't already recorded a deposit, AND we're not currently verifying
-    const shouldVerify = quote?.id && !depositPaidAt && !depositVerifying && 
-      !verificationAttempted && paymentSuccess === 'success';
-    
-    if (shouldVerify) {
-      setDepositVerifying(true);
-      setVerificationAttempted(true);
-      
-      fetch(`/api/stripe/quote/${quote.id}/verify-deposit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-      })
-        .then(res => res.json())
-        .then(result => {
-          if (result.success) {
-            setDepositPaidAt(new Date(result.depositPaidAt));
-            setDepositAmount(result.depositAmount || 0);
-            if (result.selectedOption) {
-              setSelectedOption(result.selectedOption);
-            }
-            toast({
-              title: "Payment Successful!",
-              description: "Your deposit has been received. The quote has been accepted.",
-            });
-            // Clean up URL parameter
-            window.history.replaceState({}, '', window.location.pathname);
-          } else {
-            toast({
-              variant: "destructive",
-              title: "Payment Verification",
-              description: "We couldn't verify your payment. Please try again or contact us.",
-            });
-          }
-        })
-        .catch(err => {
-          console.error('Deposit verification error:', err);
-          toast({
-            variant: "destructive",
-            title: "Verification Error",
-            description: "Failed to verify payment. Please refresh the page.",
-          });
-        })
-        .finally(() => {
-          setDepositVerifying(false);
-        });
-    }
-  }, [quote?.id, depositPaidAt, depositVerifying, verificationAttempted, toast]);
-  
-  // Handle deposit payment button click - fetch payment link and redirect
-  const handlePayDeposit = async () => {
+  // Handle deposit payment button click - open (or resume) the single-use checkout
+  const handlePayDeposit = async (method: PaymentMethod = paymentMethod) => {
     if (!quote?.id) return;
-    
-    // Validate signature and name before proceeding to payment
-    if (!signatureData) {
-      toast({ variant: "destructive", title: "Signature Required", description: "Please provide your signature before making payment." });
-      return;
-    }
-    if (!printedName.trim()) {
-      toast({ variant: "destructive", title: "Name Required", description: "Please enter your printed name before making payment." });
-      return;
-    }
-    
-    setPaymentLinkLoading(true);
-    try {
-      const response = await fetch(`/api/stripe/quote/${quote.id}/payment-link`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          selectedOption,
-          signatureImage: signatureData,
-          signerName: printedName.trim(),
-          paymentMethod,
-        }),
-      });
-      if (response.ok) {
-        const result = await response.json();
-        setDepositAmount(result.depositAmount);
-        // Redirect to the Stripe payment link
-        window.location.href = result.paymentLinkUrl;
-      } else {
-        const err = await response.json();
-        toast({
-          variant: "destructive",
-          title: "Payment Error",
-          description: err.error || "Failed to generate payment link. Please try again.",
-        });
+    // Resuming a checkout that is already open: the signature from the first
+    // try is on file, so the pad may be empty after a reload.
+    const resuming = pay.state === "checkout_open";
+    if (!resuming) {
+      if (!signatureData) {
+        toast({ variant: "destructive", title: "Signature Required", description: "Please provide your signature before making payment." });
+        return;
       }
-    } catch (err) {
-      console.error("Failed to fetch payment link:", err);
-      toast({
-        variant: "destructive",
-        title: "Payment Error",
-        description: "Failed to connect to payment service. Please try again.",
-      });
-    } finally {
-      setPaymentLinkLoading(false);
+      if (!printedName.trim()) {
+        toast({ variant: "destructive", title: "Name Required", description: "Please enter your printed name before making payment." });
+        return;
+      }
     }
+    await pay.startCheckout(method, {
+      ...(signatureData && printedName.trim() ? { signatureImage: signatureData, signerName: printedName.trim() } : {}),
+    });
   };
 
   const handleSubmit = () => {
@@ -701,7 +615,9 @@ export default function PublicQuoteView() {
     return parseFloat(quoteData.total?.toString() || "0");
   })();
   const surchargedTotal = effectiveTotal + surchargeFor(paymentMethod, effectiveTotal);
-  const depositDue = Math.max(0.5, (surchargedTotal * depositPercentage) / 100);
+  const payOption = pay.status?.options.find((o) => o.method === paymentMethod);
+  const depositDue = payOption ? payOption.amountCents / 100 : Math.max(0.5, (surchargedTotal * depositPercentage) / 100);
+  const achOffered = !pay.status || pay.status.options.some((o) => o.method === "ach");
 
   if (quoteData.status === "accepted") {
     return <QuoteAlreadyAccepted quote={quoteData} lineItems={lineItems} />;
@@ -714,6 +630,29 @@ export default function PublicQuoteView() {
   return (
     <div className="min-h-screen bg-slate-50 py-4 sm:py-8 px-3 sm:px-4">
       <div className="max-w-3xl mx-auto">
+        {isInstallQuote && (depositSettled || pay.state === "checkout_open") && (
+          <PaymentStatusPanel
+            pay={pay}
+            className="mb-4"
+            renderPayButtons={({ status, opening, disabled }) => (
+              <Button
+                onClick={() => handlePayDeposit(status.attempt?.method || paymentMethod)}
+                disabled={disabled}
+                className="w-full bg-green-600 py-4 text-base font-semibold text-white hover:bg-green-700 sm:text-lg"
+                data-testid="button-continue-checkout"
+              >
+                {opening ? (
+                  <>
+                    <Loader2 className="mr-2 h-5 w-5 animate-spin" />
+                    Opening secure checkout…
+                  </>
+                ) : (
+                  <>Continue to secure checkout{status.attempt ? ` · ${centsToMoney(status.attempt.amountCents)}` : ""}</>
+                )}
+              </Button>
+            )}
+          />
+        )}
         <div className="text-center mb-8">
           <BrandLogo />
         </div>
@@ -1067,158 +1006,96 @@ export default function PublicQuoteView() {
             </div>
 
             {/* Deposit Payment Section for Install Quotes - REQUIRED before accepting */}
-            {isInstallQuote && agreedToTerms && (
-              <div className="border-t border-slate-200 pt-4">
-                {depositVerifying ? (
-                  <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-center">
-                    <div className="flex items-center justify-center gap-2">
-                      <Loader2 className="h-5 w-5 text-blue-700 animate-spin" />
-                      <span className="text-blue-800 font-medium">Verifying payment...</span>
-                    </div>
-                  </div>
-                ) : depositPaidAt ? (
-                  <div className="bg-green-50 border border-green-200 rounded-lg p-4">
-                    <div className="flex items-center justify-center gap-2 mb-3">
-                      <CheckCircle2 className="h-6 w-6 text-green-700" />
-                      <h4 className="font-semibold text-green-800 text-lg">Quote Accepted!</h4>
-                    </div>
-                    <div className="bg-white rounded-lg p-4 border border-green-200 mb-3">
-                      <p className="text-green-800 font-medium text-center mb-2">
-                        Your {formatCurrency(depositAmount)} deposit has been received.
+            {isInstallQuote && agreedToTerms && !depositSettled && (
+              <div className="border-t border-slate-200 pt-4 space-y-4">
+                <PaymentStatusPanel
+                  pay={pay}
+                  renderPayButtons={({ status, opening, disabled }) => (
+                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center">
+                      <div className="flex items-center justify-center gap-2 mb-2">
+                        <CreditCard className="h-5 w-5 text-amber-700" />
+                        <h4 className="font-semibold text-amber-800">{depositPercentage}% Deposit Required</h4>
+                      </div>
+                      <p className="text-sm text-amber-700 mb-3">
+                        A {depositPercentage}% deposit is required before accepting this quote.
                       </p>
-                      {(quote?.selectedOption || selectedOption) && (
-                        <div className="border-t border-green-100 pt-3 mt-3">
-                          <p className="text-sm text-slate-600 text-center">
-                            Selected Package:
-                          </p>
-                          <p className="font-bold text-slate-800 text-center text-lg">
-                            {quote?.selectedOption || selectedOption}
-                          </p>
-                        </div>
-                      )}
-                      <p className="text-xs text-slate-500 text-center mt-3">
-                        Payment received on {formatDate(depositPaidAt)}
-                      </p>
-                    </div>
-                    <p className="text-sm text-green-700 text-center">
-                      Thank you! Your quote has been accepted and we will contact you shortly to schedule the work.
-                    </p>
-                    <p className="text-xs text-slate-500 text-center mt-2">
-                      The remaining balance will be due upon completion of the installation.
-                    </p>
-                  </div>
-                ) : !ONLINE_PAYMENTS_ENABLED ? (
-                  <div
-                    className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center"
-                    data-testid="notice-online-payments-off"
-                  >
-                    <h4 className="font-semibold text-amber-800 mb-2">{depositPercentage}% Deposit Required</h4>
-                    <p className="text-sm text-amber-700">
-                      A {depositPercentage}% deposit is required to accept this quote. {ONLINE_PAYMENTS_OFF_MESSAGE}
-                    </p>
-                    {financingData?.financingLink && (
-                      <>
-                        <div className="flex items-center gap-3 my-4">
-                          <div className="flex-1 h-px bg-amber-300" />
-                          <span className="text-sm font-medium text-amber-700">OR</span>
-                          <div className="flex-1 h-px bg-amber-300" />
-                        </div>
-                        <Button
-                          onClick={() => window.open(financingData.financingLink, '_blank')}
-                          variant="outline"
-                          className="w-full sm:w-auto border-blue-500 text-blue-700 hover:bg-blue-50 px-8 py-3 text-lg font-semibold"
-                          data-testid="button-apply-financing"
-                        >
-                          <ExternalLink className="mr-2 h-5 w-5" />
-                          Apply for Financing
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center">
-                    <div className="flex items-center justify-center gap-2 mb-2">
-                      <CreditCard className="h-5 w-5 text-amber-700" />
-                      <h4 className="font-semibold text-amber-800">{depositPercentage}% Deposit Required</h4>
-                    </div>
-                    <p className="text-sm text-amber-700 mb-3">
-                      A {depositPercentage}% deposit is required before accepting this quote.
-                    </p>
 
-                    {/* Choose payment method — convenience fee and deposit update live */}
-                    <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-amber-800">Choose payment method</p>
-                    <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {([
-                        { m: "card" as PaymentMethod, icon: CreditCard, label: "Card · Apple Pay · Google Pay" },
-                        { m: "ach" as PaymentMethod, icon: Landmark, label: "Bank transfer (ACH)" },
-                      ]).map(({ m, icon: Icon, label }) => {
-                        const active = paymentMethod === m;
-                        const fee = surchargeFor(m, effectiveTotal);
-                        return (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setPaymentMethod(m)}
-                            className={`rounded-lg border-2 p-3 text-left transition-colors ${active ? "border-green-600 bg-white" : "border-amber-200 bg-white/60 hover:border-amber-300"}`}
-                            data-testid={`payment-method-${m}`}
-                          >
-                            <span className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-                              <Icon className="h-4 w-4" /> {label}
-                              {active && <CheckCircle2 className="ml-auto h-4 w-4 text-green-600" />}
-                            </span>
-                            <span className="mt-0.5 block text-xs text-slate-500">
-                              +{formatCurrency(fee)} convenience fee ({surchargeLabel(m)})
-                            </span>
-                          </button>
-                        );
-                      })}
+                      {/* Choose payment method — convenience fee and deposit update live */}
+                      <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-amber-800">Choose payment method</p>
+                      <div className={`mb-3 grid grid-cols-1 gap-2 ${achOffered ? "sm:grid-cols-2" : ""}`}>
+                        {([
+                          { m: "card" as PaymentMethod, icon: CreditCard, label: "Card · Apple Pay · Google Pay" },
+                          ...(achOffered ? [{ m: "ach" as PaymentMethod, icon: Landmark, label: "Bank transfer (ACH)" }] : []),
+                        ]).map(({ m, icon: Icon, label }) => {
+                          const active = paymentMethod === m;
+                          const fee = surchargeFor(m, effectiveTotal);
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setPaymentMethod(m)}
+                              disabled={opening}
+                              className={`rounded-lg border-2 p-3 text-left transition-colors ${active ? "border-green-600 bg-white" : "border-amber-200 bg-white/60 hover:border-amber-300"}`}
+                              data-testid={`payment-method-${m}`}
+                            >
+                              <span className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                                <Icon className="h-4 w-4" /> {label}
+                                {active && <CheckCircle2 className="ml-auto h-4 w-4 text-green-600" />}
+                              </span>
+                              <span className="mt-0.5 block text-xs text-slate-500">
+                                +{formatCurrency(fee)} convenience fee ({surchargeLabel(m)})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="mb-3 rounded-lg bg-white/70 p-3 text-sm">
+                        <div className="flex justify-between text-slate-600"><span>Selected total</span><span>{formatCurrency(effectiveTotal)}</span></div>
+                        <div className="flex justify-between text-slate-600"><span>Online convenience fee ({surchargeLabel(paymentMethod)})</span><span>+{formatCurrency(surchargeFor(paymentMethod, effectiveTotal))}</span></div>
+                        <div className="mt-1 flex justify-between border-t border-slate-200 pt-1 font-semibold text-slate-800"><span>{depositPercentage}% deposit due now</span><span data-testid="text-deposit-due">{formatCurrency(depositDue)}</span></div>
+                      </div>
+                      <Button
+                        onClick={() => handlePayDeposit()}
+                        disabled={disabled || (quoteData.quoteMode === "options" && !selectedOption)}
+                        className="w-full sm:w-auto bg-green-600 hover:bg-green-700 text-white px-8 py-3 text-lg font-semibold disabled:bg-slate-300"
+                        data-testid="button-pay-deposit"
+                      >
+                        {opening ? (
+                          <>
+                            <Loader2 className="mr-2 h-5 w-5 animate-spin" />
+                            Opening secure checkout…
+                          </>
+                        ) : (
+                          <>
+                            {paymentMethod === "ach" ? <Landmark className="mr-2 h-5 w-5" /> : <CreditCard className="mr-2 h-5 w-5" />}
+                            {status.state === "checkout_open" ? "Continue to checkout" : "Pay"} {formatCurrency(depositDue)} Deposit{status.state === "checkout_open" ? "" : " Now"}
+                          </>
+                        )}
+                      </Button>
+                      <p className="text-xs text-amber-600 mt-2">
+                        {paymentMethod === "ach" ? "Pay directly from your bank account" : "Secure payment powered by Stripe"} · {depositPercentage}% deposit · You can only be charged once
+                      </p>
                     </div>
-                    <div className="mb-3 rounded-lg bg-white/70 p-3 text-sm">
-                      <div className="flex justify-between text-slate-600"><span>Selected total</span><span>{formatCurrency(effectiveTotal)}</span></div>
-                      <div className="flex justify-between text-slate-600"><span>Online convenience fee ({surchargeLabel(paymentMethod)})</span><span>+{formatCurrency(surchargeFor(paymentMethod, effectiveTotal))}</span></div>
-                      <div className="mt-1 flex justify-between border-t border-slate-200 pt-1 font-semibold text-slate-800"><span>{depositPercentage}% deposit due now</span><span data-testid="text-deposit-due">{formatCurrency(depositDue)}</span></div>
+                  )}
+                />
+
+                {financingData?.financingLink && (pay.state === "payable" || pay.state === "checkout_open" || pay.state === "off") && (
+                  <div className="text-center">
+                    <div className="flex items-center gap-3 my-4">
+                      <div className="flex-1 h-px bg-amber-300" />
+                      <span className="text-sm font-medium text-amber-700">OR</span>
+                      <div className="flex-1 h-px bg-amber-300" />
                     </div>
                     <Button
-                      onClick={handlePayDeposit}
-                      disabled={paymentLinkLoading || (quoteData.quoteMode === "options" && !selectedOption)}
-                      className="w-full sm:w-auto bg-green-600 hover:bg-green-700 text-white px-8 py-3 text-lg font-semibold disabled:bg-slate-300"
-                      data-testid="button-pay-deposit"
+                      onClick={() => window.open(financingData.financingLink, '_blank')}
+                      variant="outline"
+                      className="w-full sm:w-auto border-blue-500 text-blue-700 hover:bg-blue-50 px-8 py-3 text-lg font-semibold"
+                      data-testid="button-apply-financing"
                     >
-                      {paymentLinkLoading ? (
-                        <>
-                          <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-                          Generating Payment Link...
-                        </>
-                      ) : (
-                        <>
-                          {paymentMethod === "ach" ? <Landmark className="mr-2 h-5 w-5" /> : <CreditCard className="mr-2 h-5 w-5" />}
-                          Pay {formatCurrency(depositDue)} Deposit Now
-                        </>
-                      )}
+                      <ExternalLink className="mr-2 h-5 w-5" />
+                      Apply for Financing
                     </Button>
-                    <p className="text-xs text-amber-600 mt-2">
-                      {paymentMethod === "ach" ? "Pay directly from your bank account" : "Secure payment powered by Stripe"} · {depositPercentage}% deposit
-                    </p>
-                    
-                    {financingData?.financingLink && (
-                      <>
-                        <div className="flex items-center gap-3 my-4">
-                          <div className="flex-1 h-px bg-amber-300" />
-                          <span className="text-sm font-medium text-amber-700">OR</span>
-                          <div className="flex-1 h-px bg-amber-300" />
-                        </div>
-                        <Button
-                          onClick={() => window.open(financingData.financingLink, '_blank')}
-                          variant="outline"
-                          className="w-full sm:w-auto border-blue-500 text-blue-700 hover:bg-blue-50 px-8 py-3 text-lg font-semibold"
-                          data-testid="button-apply-financing"
-                        >
-                          <ExternalLink className="mr-2 h-5 w-5" />
-                          Apply for Financing
-                        </Button>
-                        <p className="text-xs text-blue-600 mt-2">Low monthly payments available</p>
-                      </>
-                    )}
+                    <p className="text-xs text-blue-600 mt-2">Low monthly payments available</p>
                   </div>
                 )}
               </div>

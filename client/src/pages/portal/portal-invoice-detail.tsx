@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { useParams, useLocation, Link } from "wouter";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -9,7 +8,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
 import { ArrowLeft, FileText, CheckCircle2, MapPin, Calendar, CreditCard, Loader2, User } from "lucide-react";
 import ghvacLogo from "@assets/ghvac-logo.png";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { PaymentStatusPanel } from "@/components/payments/payment-status-panel";
+import { payEndpoints, usePayment } from "@/lib/payments";
 
 const BRAND_COLOR = "#711419";
 
@@ -77,13 +77,6 @@ export default function PortalInvoiceDetail() {
   const { id } = useParams<{ id: string }>();
   const [location] = useLocation();
   const queryClient = useQueryClient();
-  const [paymentVerified, setPaymentVerified] = useState(false);
-  const [isVerifying, setIsVerifying] = useState(false);
-  const [isGeneratingPayment, setIsGeneratingPayment] = useState(false);
-  const [paymentError, setPaymentError] = useState<string | null>(null);
-  
-  const isPaymentSuccess = location.includes("payment=success");
-
   const { data, isLoading, error, refetch } = useQuery<InvoiceResponse>({
     queryKey: ["/api/portal/invoice", id],
     queryFn: async () => {
@@ -98,58 +91,12 @@ export default function PortalInvoiceDetail() {
   const lineItems = data?.lineItems || [];
   const statusInfo = invoice ? statusConfig[invoice.status] || statusConfig.sent : null;
 
-  // Auto-verify payment when redirected from Stripe payment success
-  useEffect(() => {
-    if (isPaymentSuccess && id && invoice && invoice.status !== "paid" && !paymentVerified && !isVerifying) {
-      setIsVerifying(true);
-      fetch(`/api/stripe/invoice/${id}/verify-payment`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-      })
-        .then(res => res.json())
-        .then(result => {
-          if (result.success) {
-            setPaymentVerified(true);
-            refetch();
-          }
-        })
-        .catch(err => console.error("Payment verification error:", err))
-        .finally(() => setIsVerifying(false));
-    }
-  }, [isPaymentSuccess, id, invoice, paymentVerified, isVerifying, refetch]);
-
-  // Handle Pay Now button click - generates payment link and opens in new tab
-  const handlePayNow = async () => {
-    if (!invoice || !id) return;
-    setIsGeneratingPayment(true);
-    setPaymentError(null);
-    try {
-      const res = await fetch(`/api/stripe/invoice/${id}/payment-link`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.alreadyPaid) {
-          refetch(); // Refresh to show updated status
-          setPaymentError("This invoice has already been paid.");
-        } else {
-          setPaymentError(data.error || "Failed to generate payment link");
-        }
-        return;
-      }
-      if (data.paymentLinkUrl) {
-        window.open(data.paymentLinkUrl, '_blank');
-      } else {
-        setPaymentError("No payment link returned");
-      }
-    } catch (err) {
-      console.error('Error generating payment link:', err);
-      setPaymentError("Failed to generate payment link. Please try again.");
-    } finally {
-      setIsGeneratingPayment(false);
-    }
-  };
+  // Payment state comes from the server (see client/src/lib/payments.ts).
+  const pay = usePayment(id ? payEndpoints.portalInvoice(id) : null, {
+    enabled: !!id,
+    onSettled: () => void refetch(),
+  });
+  const panelOnTop = pay.state === "paid" || pay.state === "processing" || pay.state === "confirming" || pay.returning;
 
   if (isLoading) {
     return (
@@ -200,45 +147,7 @@ export default function PortalInvoiceDetail() {
           />
         </div>
 
-        {isPaymentSuccess && (
-          <Card className="rounded-[4px] shadow-none border-0 border-l-4 border-l-green-500 bg-green-50">
-            <CardContent className="p-6">
-              <div className="flex items-center gap-4">
-                <div className="p-3 bg-green-100 rounded-[3px]">
-                  <CheckCircle2 className="h-8 w-8 text-green-600" />
-                </div>
-                <div>
-                  <h2 className="text-xl font-semibold text-green-800" data-testid="text-payment-success">
-                    Payment Successful!
-                  </h2>
-                  <p className="text-green-700">
-                    Thank you for your payment. A confirmation email will be sent shortly.
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-
-        {!isPaymentSuccess && invoice.status === "paid" && (
-          <Card className="rounded-[4px] shadow-none border-0 border-l-4 border-l-green-500 bg-green-50">
-            <CardContent className="p-6">
-              <div className="flex items-center gap-4">
-                <div className="p-3 bg-green-100 rounded-[3px]">
-                  <CheckCircle2 className="h-8 w-8 text-green-600" />
-                </div>
-                <div>
-                  <h2 className="text-xl font-semibold text-green-800" data-testid="text-already-paid">
-                    Invoice Already Paid
-                  </h2>
-                  <p className="text-green-700">
-                    This invoice has been paid in full. Thank you for your payment!
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        )}
+        {panelOnTop && <PaymentStatusPanel pay={pay} />}
 
         <Card className="rounded-[4px] border border-slate-300/70 bg-white shadow-none" data-testid="card-invoice">
           <CardHeader className="pb-4">
@@ -388,43 +297,8 @@ export default function PortalInvoiceDetail() {
               )}
             </div>
 
-            {/* Pay Now Button - only show when invoice is unpaid and has balance */}
-            {invoice.status !== "paid" && invoice.status !== "void" && parseFloat(invoice.balanceDue || "0") > 0 && !isPaymentSuccess && (
-              <div className="mt-6">
-                {paymentError && (
-                  <div className="mb-3 p-3 bg-red-50 border border-red-200 rounded-[4px] text-red-700 text-sm">
-                    {paymentError}
-                  </div>
-                )}
-                {!ONLINE_PAYMENTS_ENABLED ? (
-                  <div
-                    className="p-3 bg-amber-50 border border-amber-200 rounded-[4px] text-amber-800 text-sm text-center"
-                    data-testid="notice-online-payments-off"
-                  >
-                    {ONLINE_PAYMENTS_OFF_MESSAGE}
-                  </div>
-                ) : (
-                <Button 
-                  onClick={handlePayNow}
-                  disabled={isGeneratingPayment}
-                  className="w-full text-white"
-                  style={{ backgroundColor: BRAND_COLOR }}
-                  data-testid="button-pay-now"
-                >
-                  {isGeneratingPayment ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Generating Payment Link...
-                    </>
-                  ) : (
-                    <>
-                      <CreditCard className="mr-2 h-4 w-4" />
-                      Pay Now - {formatCurrency(invoice.balanceDue)}
-                    </>
-                  )}
-                </Button>
-                )}
-              </div>
+            {!panelOnTop && invoice.status !== "void" && (
+              <PaymentStatusPanel pay={pay} hideWhenUnavailable className="mt-6" />
             )}
 
             {invoice.notes && (

@@ -4,6 +4,7 @@ import { usePageTitle } from "@/hooks/use-page-title";
 import { useLocation, useParams, useSearch, Link } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { getQueryFn, apiRequest, queryClient } from "@/lib/queryClient";
+import { isRecordDeclined, recordInvoicePayment } from "@/components/payments/staff-payment";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -4853,7 +4854,7 @@ export default function CrmCustomerDetail() {
 
   const invoicePayMutation = useMutation({
     mutationFn: async ({ invoiceId, amountPaid, paymentMethod }: { invoiceId: string; amountPaid: string; paymentMethod: string }) => {
-      const res = await apiRequest("POST", `/api/crm/invoices/${invoiceId}/pay`, { amountPaid, paymentMethod });
+      const res = await recordInvoicePayment(invoiceId, { amountPaid, paymentMethod });
       if (!res.ok) {
         const data = await res.json();
         throw new Error(data.message || "Failed to record payment");
@@ -4871,6 +4872,7 @@ export default function CrmCustomerDetail() {
       setInvoicePaymentMethod("check");
     },
     onError: (error: Error) => {
+      if (isRecordDeclined(error)) return;
       toast({ title: "Failed to record payment", description: error.message, variant: "destructive" });
     },
   });

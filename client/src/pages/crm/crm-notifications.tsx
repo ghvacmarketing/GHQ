@@ -322,6 +322,8 @@ function getLink(entityType: string | null, entityId: string | null): string | n
     case "lead": return "/crm/prospect-funnel";
     case "project": return `/crm/projects/${entityId}`;
     case "work_order": return `/crm/work-orders/${entityId}`;
+    // E-sign deposit alerts (server/payments/notices.ts) open the document.
+    case "signature_document": return `/crm/esign/${entityId}`;
     case "quote": return `/crm/quotes/${entityId}`;
     case "invoice": return `/crm/invoices/${entityId}`;
     case "agreement": return "/crm/agreements";

@@ -7,8 +7,7 @@ import { ObjectStorageService, ObjectNotFoundError } from "./replit_integrations
 import { flattenSignedPdf, getPdfPageCount } from "./services/esign-pdf";
 import { sendEmail as sendViaGmail } from "./services/gmailService";
 import { pickGmailSender } from "./services/crmInvoiceEmail";
-import { getUncachableStripeClient } from "./stripeClient";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { confirmPayment, getPayStatus, issueCheckout } from "./payments/core";
 import type { InsertSignatureField, SignatureDocument } from "@shared/schema";
 
 const objectStorageService = new ObjectStorageService();
@@ -620,120 +619,76 @@ export function registerEsignRoutes(app: Express): void {
     }
   });
 
-  // Generate (or reuse) the Stripe deposit payment link for a signed document.
-  // Signing is required first: the recipient must have completed their signature.
-  app.post("/api/sign/:token/payment-link", async (req, res) => {
-    try {
-      const recipient = await storage.getSignatureRecipientByToken(req.params.token);
-      if (!recipient) return res.status(404).json({ message: "Invalid link" });
-      const doc = await storage.getSignatureDocument(recipient.documentId);
-      if (!doc) return res.status(404).json({ message: "Not found" });
+  // ── Deposit payment for a signed document ──
+  // Same guard as invoices and quote deposits (server/payments/core.ts): one
+  // single-use checkout at a time, recorded by the one payment recorder. The
+  // signing token in the URL is the credential, as for the rest of this page.
+  async function depositContext(token: string) {
+    const recipient = await storage.getSignatureRecipientByToken(token);
+    if (!recipient) return null;
+    const doc = await storage.getSignatureDocument(recipient.documentId);
+    if (!doc) return null;
+    return { recipient, doc };
+  }
 
-      if (!doc.depositEnabled || !doc.depositAmountCents || doc.depositAmountCents <= 0) {
-        return res.status(400).json({ message: "No deposit is requested on this document." });
-      }
+  app.get("/api/sign/:token/pay/status", async (req, res) => {
+    try {
+      const ctx = await depositContext(req.params.token);
+      if (!ctx) return res.status(404).json({ code: "not_found", error: "Invalid link" });
+      res.json(await getPayStatus("esign_deposit", ctx.doc.id));
+    } catch (err) {
+      console.error("[esign] pay status error:", err);
+      res.status(500).json({ code: "error", error: "Something went wrong on our side." });
+    }
+  });
+
+  app.post("/api/sign/:token/pay/checkout", async (req, res) => {
+    try {
+      const ctx = await depositContext(req.params.token);
+      if (!ctx) return res.status(404).json({ code: "not_found", error: "Invalid link" });
       // Signing must be complete first: every required field needs a value
       // (persisted via save-draft before the signer is redirected to pay).
-      const myFields = await storage.getSignatureFieldsByRecipient(recipient.id);
+      const myFields = await storage.getSignatureFieldsByRecipient(ctx.recipient.id);
       const missing = myFields.filter((f) => f.required && (!f.value || String(f.value).trim().length === 0));
       if (missing.length > 0) {
-        return res.status(400).json({ message: "Please complete all required fields before paying.", requiresSignature: true });
+        return res.status(400).json({
+          code: "signature_required",
+          error: "Please complete all required fields before paying.",
+          requiresSignature: true,
+          status: await getPayStatus("esign_deposit", ctx.doc.id),
+        });
       }
-      if (doc.depositPaidAt) {
-        return res.json({ paid: true, paymentLinkUrl: null });
-      }
-      // Kill switch (shared/online-payments.ts): no Stripe links while off.
-      if (!ONLINE_PAYMENTS_ENABLED) {
-        return res.status(503).json({ message: ONLINE_PAYMENTS_OFF_MESSAGE, onlinePaymentsDisabled: true });
-      }
-
-      const stripe = await getUncachableStripeClient();
-      // Reuse the stored link only while Stripe still has it active — a link
-      // deactivated by the kill switch (or by hand) is replaced with a new one.
-      if (doc.stripePaymentLinkUrl && doc.stripePaymentLinkId) {
-        const existing = await stripe.paymentLinks.retrieve(doc.stripePaymentLinkId).catch(() => null);
-        if (existing?.active) {
-          return res.json({ paymentLinkUrl: doc.stripePaymentLinkUrl, amount: doc.depositAmountCents / 100 });
-        }
-      }
-
-      const amount = Math.max(50, doc.depositAmountCents);
-      const link = await stripe.paymentLinks.create({
-        line_items: [
-          {
-            price_data: {
-              currency: "usd",
-              product_data: {
-                name: `Deposit — ${doc.title}`.slice(0, 250),
-                description: doc.depositMode === "percent" && doc.depositPercentage
-                  ? `${doc.depositPercentage}% deposit`
-                  : "Contract deposit",
-              },
-              unit_amount: amount,
-            },
-            quantity: 1,
-          },
-        ],
-        metadata: { type: "esign_deposit", documentId: doc.id },
-        after_completion: {
-          type: "redirect",
-          redirect: { url: `${signingUrl(req, req.params.token)}?paid=1` },
-        },
+      const { httpStatus, ...reply } = await issueCheckout({
+        kind: "esign_deposit",
+        targetId: ctx.doc.id,
+        method: "card",
+        via: "esign",
+        returnUrl: signingUrl(req, req.params.token),
+        payerEmail: ctx.recipient.email,
       });
-
-      await storage.updateSignatureDocument(doc.id, {
-        stripePaymentLinkId: link.id,
-        stripePaymentLinkUrl: link.url,
-      } as any);
-
-      res.json({ paymentLinkUrl: link.url, amount: amount / 100 });
+      res.status(httpStatus).json(reply);
     } catch (err: any) {
-      console.error("[esign] payment-link error:", err);
-      res.status(500).json({ message: err?.message || "Failed to create payment link" });
+      console.error("[esign] pay checkout error:", err);
+      res.status(500).json({ code: "error", error: "We couldn't open the secure checkout. You have not been charged." });
     }
   });
 
-  // Verify a deposit payment on return from Stripe and mark it paid.
-  app.post("/api/sign/:token/verify-payment", async (req, res) => {
+  app.post("/api/sign/:token/pay/confirm", async (req, res) => {
     try {
-      const recipient = await storage.getSignatureRecipientByToken(req.params.token);
-      if (!recipient) return res.status(404).json({ message: "Invalid link" });
-      const doc = await storage.getSignatureDocument(recipient.documentId);
-      if (!doc) return res.status(404).json({ message: "Not found" });
-
-      if (doc.depositPaidAt) {
-        return res.json({ paid: true, paidAt: doc.depositPaidAt, amount: (doc.depositAmountCents || 0) / 100 });
-      }
-      if (!doc.stripePaymentLinkId) {
-        return res.json({ paid: false });
-      }
-
-      const stripe = await getUncachableStripeClient();
-      const sessions = await stripe.checkout.sessions.list({ payment_link: doc.stripePaymentLinkId, limit: 10 });
-      for (const session of sessions.data) {
-        if (session.payment_status !== "paid" || session.status !== "complete") continue;
-        const piId = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id || null;
-        if (!piId) continue;
-        const pi: any = await stripe.paymentIntents.retrieve(piId, { expand: ["charges.data"] });
-        if (pi.status !== "succeeded" || (pi.amount_received ?? 0) <= 0) continue;
-        const wasRefunded =
-          (pi.amount_refunded ?? 0) > 0 ||
-          pi.charges?.data?.some((c: any) => c.refunded || (c.amount_refunded ?? 0) > 0 || c.status !== "succeeded");
-        if (wasRefunded) continue;
-
-        const now = new Date();
-        await storage.updateSignatureDocument(doc.id, {
-          depositPaidAt: now,
-          depositAmountCents: pi.amount_received ?? doc.depositAmountCents,
-          stripePaymentIntentId: piId,
-        } as any);
-        return res.json({ paid: true, paidAt: now, amount: (pi.amount_received ?? doc.depositAmountCents ?? 0) / 100 });
-      }
-
-      res.json({ paid: false });
+      const ctx = await depositContext(req.params.token);
+      if (!ctx) return res.status(404).json({ code: "not_found", error: "Invalid link" });
+      const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId : null;
+      res.json(await confirmPayment("esign_deposit", ctx.doc.id, { sessionId }));
     } catch (err: any) {
-      console.error("[esign] verify-payment error:", err);
-      res.status(500).json({ message: err?.message || "Failed to verify payment" });
+      console.error("[esign] pay confirm error:", err);
+      res.status(500).json({ code: "error", error: "Something went wrong on our side." });
     }
   });
+
+  // Retired: these handed out a reusable payment link and recorded the
+  // deposit only if the signer came back to this page.
+  const retired = (_req: Request, res: Response) =>
+    res.status(410).json({ message: "This page is out of date. Please refresh and try again.", code: "refresh_required" });
+  app.post("/api/sign/:token/payment-link", retired);
+  app.post("/api/sign/:token/verify-payment", retired);
 }

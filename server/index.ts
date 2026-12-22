@@ -72,8 +72,8 @@ async function initStripe() {
 // Initialize Stripe (don't await - let server start)
 initStripe();
 
-// While online payments are switched off (shared/online-payments.ts), shut
-// the payment links customers already hold. No-op when payments are enabled.
+// Retire any old reusable payment link (always), and while online payments
+// are switched off (shared/online-payments.ts) expire open checkouts too.
 startStripeKillSwitch();
 
 // Immediate health check endpoint - must be first to pass Cloud Run health checks
@@ -1200,8 +1200,88 @@ async function runWaterHeaterSeeds() {
   }
 }
 
+// The double-payment guard's ledger (see paymentAttempts in shared/schema.ts
+// and server/payments/core.ts). The partial unique index is the hard rule:
+// one live online checkout per invoice / quote deposit / e-sign deposit.
+async function runPaymentAttemptsMigration() {
+  try {
+    const { db } = await import("./db");
+    const { sql } = await import("drizzle-orm");
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS payment_attempts (
+        id varchar PRIMARY KEY DEFAULT gen_random_uuid(),
+        target_type text NOT NULL,
+        target_id varchar NOT NULL,
+        provider text NOT NULL DEFAULT 'stripe',
+        method text NOT NULL,
+        status text NOT NULL DEFAULT 'creating',
+        amount_cents integer NOT NULL,
+        base_cents integer NOT NULL,
+        surcharge_cents integer NOT NULL DEFAULT 0,
+        currency text NOT NULL DEFAULT 'usd',
+        provider_session_id text,
+        provider_payment_intent_id text,
+        checkout_url text,
+        expires_at timestamp,
+        via text NOT NULL DEFAULT 'public',
+        created_by_id varchar,
+        meta json,
+        payer_email text,
+        pm_brand text,
+        pm_last4 text,
+        paid_at timestamp,
+        failed_at timestamp,
+        failure_reason text,
+        applied_at timestamp,
+        applied_cents integer,
+        side_effects_at timestamp,
+        duplicate boolean NOT NULL DEFAULT false,
+        duplicate_reason text,
+        refund_due_cents integer NOT NULL DEFAULT 0,
+        refunded_cents integer NOT NULL DEFAULT 0,
+        refund_id text,
+        refund_error text,
+        refund_tries integer NOT NULL DEFAULT 0,
+        refunded_at timestamp,
+        next_check_at timestamp,
+        last_checked_at timestamp,
+        check_error text,
+        notices_sent json,
+        created_at timestamp DEFAULT now(),
+        updated_at timestamp DEFAULT now()
+      )
+    `);
+    await db.execute(sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS payment_attempts_one_live_per_target
+      ON payment_attempts (target_type, target_id)
+      WHERE status IN ('creating', 'open', 'processing')
+    `);
+    await db.execute(sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS payment_attempts_session_uq
+      ON payment_attempts (provider_session_id)
+      WHERE provider_session_id IS NOT NULL
+    `);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS payment_attempts_target_idx ON payment_attempts (target_type, target_id)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS payment_attempts_status_idx ON payment_attempts (status)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS payment_attempts_intent_idx ON payment_attempts (provider_payment_intent_id)`);
+  } catch (err) {
+    // Not fatal for the rest of the app, and safe for payments: without the
+    // table no checkout can be issued (every issue starts with an INSERT).
+    console.error("Payment attempts migration error:", err);
+  }
+}
+
 (async () => {
   await runSessionRevocationMigration();
+  await runPaymentAttemptsMigration();
+  // Keeps the payment ledger in step with Stripe (open checkouts, bank
+  // transfers clearing, refunds owed) even if a webhook never arrives.
+  try {
+    const { startPaymentReconciler } = await import("./payments/core");
+    startPaymentReconciler();
+  } catch (err) {
+    console.error("Payment reconciler failed to start:", err);
+  }
   await runEmailForwardingMigration();
   await runTaggedCommentMigrations();
   await runInstallPlannerMigrations();
@@ -1255,9 +1335,10 @@ async function runWaterHeaterSeeds() {
     port,
     host: "0.0.0.0",
   };
-  // SO_REUSEPORT is not supported on Windows (throws ENOTSUP); only enable it
-  // on platforms that support it (e.g. Linux/Replit).
-  if (process.platform !== "win32") {
+  // SO_REUSEPORT is not supported on Windows or macOS (listen throws
+  // ENOTSUP); only enable it where Node supports it. Production runs on
+  // Linux (Render), so nothing changes there.
+  if (process.platform === "linux") {
     listenOptions.reusePort = true;
   }
   server.listen(listenOptions, () => {

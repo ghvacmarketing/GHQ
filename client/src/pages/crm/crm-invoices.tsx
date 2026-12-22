@@ -4,6 +4,7 @@ import { useLocation } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useSmoothLoading } from "@/hooks/use-smooth-loading";
 import { getQueryFn, apiRequest, queryClient } from "@/lib/queryClient";
+import { isRecordDeclined, recordInvoicePayment } from "@/components/payments/staff-payment";
 
 // Debug logging for cache hits
 const DEBUG_CACHE = true;
@@ -355,7 +356,7 @@ export default function CrmInvoices() {
     }
 
     try {
-      const res = await apiRequest("POST", `/api/crm/invoices/${selectedInvoiceId}/pay`, {
+      const res = await recordInvoicePayment(selectedInvoiceId!, {
         amountPaid: amount.toFixed(2),
         paymentMethod: paymentMethod,
         paymentReference: paymentNotes || undefined,
@@ -375,6 +376,7 @@ export default function CrmInvoices() {
       setPaymentNotes("");
       setPaymentMethod("check");
     } catch (error) {
+      if (isRecordDeclined(error)) return;
       toast({ title: "Error", description: error instanceof Error ? error.message : "Failed to record payment.", variant: "destructive" });
     }
   };

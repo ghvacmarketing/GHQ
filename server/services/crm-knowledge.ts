@@ -48,14 +48,14 @@ When creating or editing an invoice, the "Auto Pay" or "Auto Invoice" option mea
 - This eliminates manual invoice creation for recurring maintenance customers
 
 ### Invoice Payment Methods
-- **Stripe**: Customer pays via credit card through secure payment link
+- **Stripe**: Customer pays by card or bank transfer (ACH) on the invoice's own page, through a single-use secure checkout (see "One payment only" below)
 - **Manual Payment**: Record check, cash, or other payment methods
 - **Financing**: Customer applied for financing (GreenSky or other provider)
 
 ### Invoice Portal
 - Customers receive a unique link to view and pay their invoice online
 - Portal shows invoice details, line items, and total
-- Payment button links to Stripe checkout
+- Pay buttons open a single-use Stripe checkout; the page then shows Paid, or Bank transfer processing, and the buttons disappear
 - Portal tracks when customer views the invoice
 
 ---
@@ -245,8 +245,8 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
   only: Custom Install, Proposal, and Custom Service. Quick/service quotes
   have NO online payment — those are collected by invoice or in person.
 - The online flow is sign-then-pay: the customer signs on the quote page
-  (name + signature) FIRST, then gets a secure Stripe link for the
-  DEPOSIT — never the full total up front.
+  (name + signature) FIRST, then goes to a secure single-use Stripe
+  checkout for the DEPOSIT — never the full total up front.
 - The deposit percentage is a COMPANY SETTING, not a fixed rule: CRM →
   Settings → Payments → "Default Deposit Percentage". 50% is only the
   default when nothing has been saved there. NEVER say "all quotes require
@@ -263,6 +263,66 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
   request its own deposit — a percent of the total OR an exact dollar
   amount — chosen when the document is built. Independent of the quote
   deposit setting.
+
+### One payment only: the double-payment safeguards (HOW IT ACTUALLY WORKS)
+- Every online payment (invoice, quote deposit, e-sign deposit) goes through
+  a SINGLE-USE secure checkout: it can be completed once and expires after
+  about 30 minutes. GHQ no longer hands out reusable Stripe payment links,
+  and old links are shut off.
+- Only ONE checkout can be open per invoice or deposit. If the customer
+  comes back, the Pay button reopens that same checkout. GHQ asks Stripe
+  before issuing another one, and refuses if it cannot get an answer.
+- The customer's page always says where things stand, in plain words:
+  "Confirming your payment…", "Paid. Thank you!" (amount, date, card last 4
+  and a confirmation code that starts with GH-), "Bank transfer received.
+  It clears in 3 to 5 business days. You do not need to pay again.", or
+  "Your last payment did not go through. No money was collected." Pay
+  buttons are gone once something is paid or a bank transfer is clearing,
+  on every device. A toast announces each change.
+- Bank transfer (ACH) takes 3 to 5 business days to clear. While it is
+  clearing the invoice or deposit shows "Bank transfer processing" and
+  paying again by card is blocked. If the transfer fails, the customer is
+  emailed and the Pay buttons come back.
+- E-sign document deposits are CARD ONLY (no bank transfer) and carry no
+  fee, because the document can only be finished once the deposit is paid.
+- "Payment Link" button (CRM invoice detail and quote detail): gives the
+  link to GHQ's own customer page for that invoice or quote, with Copy,
+  Open and Send via Text. It is safe to send more than once. If the item is
+  already paid or a bank transfer is clearing, the button says so and gives
+  no link.
+- Field app: "Take Card Payment" on a job opens the single-use checkout.
+  On the mobile invoice screen it shows a QR code for GHQ's invoice page:
+  the customer scans it and pays on their own phone ("Pay on this phone"
+  and "Text payment link to customer" are also there). The screen changes
+  to Paid, or to Bank transfer received, by itself.
+- CRM invoice detail → Financial Summary has an "Online payment" box: a
+  status chip (Checkout open / Confirming payment / Bank transfer
+  processing / Paid online / Online payment failed), a "Check now" button
+  while something is in flight, and the list of every online attempt with
+  amount, method and confirmation code.
+- Quote detail: the "Check Deposit" button asks the processor right now
+  whether the deposit was paid (it also finds a payment made through an old
+  link). A chip shows a deposit that is in flight.
+- Recording cash or a check (Record Payment) on an invoice: GHQ first
+  closes any checkout the customer still has open. If the invoice was just
+  paid online, nothing is recorded and the screen says so. If a bank
+  transfer is clearing, GHQ asks before recording ("Record anyway" /
+  "Don't record"); if staff record anyway, the bank transfer is refunded
+  automatically when it clears.
+- Safety net for payments GHQ cannot block (a check AND an online payment
+  for the same invoice, a charge made directly in Stripe): the online
+  payment is refunded automatically, the customer gets an email, and
+  owners and admins get an alert. Stripe keeps its processing fee on a
+  refund. Finds that are older than two weeks, or that came through an old
+  link, are flagged for office review, not refunded automatically.
+- Alerts: owners and admins get a bell notification when an online payment
+  is received or a bank transfer starts, and a bell notification plus an
+  email when a payment fails, a duplicate is refunded, something needs
+  review, or a refund could not be issued. Clicking the alert opens the
+  invoice, quote or document.
+- Customers get an email when their payment is received, when a bank
+  transfer starts, if it fails, and when a refund is issued.
+- Invoices with a balance under $0.50 cannot be paid online.
 
 ### Card convenience fee (COMPANY POLICY)
 - Credit card payments carry a 3% convenience fee ON THE AMOUNT CHARGED to

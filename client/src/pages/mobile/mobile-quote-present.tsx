@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { QuoteLineDescription } from "@/components/crm/quote-line-description";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useParams, useLocation } from "wouter";
@@ -12,6 +12,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
 import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_STAFF_MESSAGE } from "@shared/online-payments";
 import { queryClient } from "@/lib/queryClient";
+import { confirmStaffPayment, staffPayKey, staffTakePayment, useStaffPayment } from "@/components/payments/staff-payment";
+import { centsToMoney } from "@shared/payment-status";
 import { useRequireCrmAuth } from "@/hooks/use-require-crm-auth";
 import ghvacLogo from "@assets/ghvac-logo.png";
 import {
@@ -154,65 +156,39 @@ export default function MobileQuotePresent() {
       return next;
     });
   };
+  // Where the deposit stands, from the server: checkout open, bank transfer
+  // clearing, or paid. It keeps checking while a checkout is open, so this
+  // screen flips to "received" by itself when the customer pays in the
+  // other tab. Nothing here is decided from the web address.
+  const { data: depositView } = useStaffPayment("quote", quote?.id, {
+    enabled: !!quote?.id && isDepositQuote && quote?.status !== "accepted" && !depositPaidAt,
+  });
+  const depositState = depositView?.status.state;
+  const depositAttempt = depositView?.status.attempt;
+
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const paymentSuccess = params.get('payment');
-    
-    // Don't verify if already accepted or deposit already recorded
-    const shouldVerify = quote?.id && quote?.status !== 'accepted' && !depositPaidAt && !depositVerifying && 
-      (paymentSuccess === 'success' || (quote?.stripePaymentLinkId && isDepositQuote));
-    
-    if (shouldVerify) {
-      setDepositVerifying(true);
-      
-      fetch(`/api/stripe/quote/${quote.id}/verify-deposit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-      })
-        .then(res => res.json())
-        .then(result => {
-          if (result.success && result.depositPaidAt) {
-            setDepositPaidAt(new Date(result.depositPaidAt));
-            setDepositAmount(result.depositAmount || 0);
-            if (result.selectedOption) {
-              setSelectedOption(result.selectedOption);
-            }
-            if (paymentSuccess === 'success') {
-              toast({
-                title: "Payment Successful!",
-                description: "Deposit has been received. Quote has been accepted.",
-              });
-            }
-            // Clean up URL parameter if present
-            if (paymentSuccess) {
-              window.history.replaceState({}, '', window.location.pathname);
-            }
-            // Refresh quote data to show updated status
-            queryClient.invalidateQueries({ queryKey: ["/api/crm/quotes", id] });
-          } else if (paymentSuccess === 'success') {
-            toast({
-              variant: "destructive",
-              title: "Payment Verification",
-              description: result.success ? "Payment processing - please refresh in a moment." : "We couldn't verify the payment. Please try again.",
-            });
-          }
-        })
-        .catch(err => {
-          console.error('Deposit verification error:', err);
-          if (paymentSuccess === 'success') {
-            toast({
-              variant: "destructive",
-              title: "Verification Error",
-              description: "Failed to verify payment. Please refresh the page.",
-            });
-          }
-        })
-        .finally(() => {
-          setDepositVerifying(false);
-        });
-    }
-  }, [quote?.id, quote?.stripePaymentLinkId, depositPaidAt, depositVerifying, isDepositQuote, toast, id]);
+    if (depositState !== "paid" || depositPaidAt) return;
+    setDepositPaidAt(new Date(depositView?.status.paidAt || depositAttempt?.paidAt || Date.now()));
+    if (depositAttempt) setDepositAmount(depositAttempt.baseCents / 100);
+    toast({ title: "Payment received", description: "The deposit has been received and the quote is accepted." });
+    queryClient.invalidateQueries({ queryKey: ["/api/crm/quotes", id] });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [depositState]);
+
+  // A quote that once had a reusable link from before the fix: ask the
+  // processor once whether that link was paid.
+  const legacyCheckedRef = useRef(false);
+  useEffect(() => {
+    if (legacyCheckedRef.current) return;
+    if (!quote?.id || !isDepositQuote || quote?.status === "accepted" || depositPaidAt || !quote?.stripePaymentLinkId) return;
+    legacyCheckedRef.current = true;
+    setDepositVerifying(true);
+    confirmStaffPayment("quote", quote.id)
+      .then((next) => queryClient.setQueryData(staffPayKey("quote", quote.id), next))
+      .catch(() => {})
+      .finally(() => setDepositVerifying(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quote?.id, quote?.stripePaymentLinkId, isDepositQuote, depositPaidAt]);
 
   const acceptInPersonMutation = useMutation({
     mutationFn: async (data: { signatureImage: string; signerName: string; selectedOption?: string | null }) => {
@@ -350,33 +326,21 @@ export default function MobileQuotePresent() {
       return;
     }
     
+    // Opens the single-use deposit checkout in a new tab. The server refuses
+    // if the deposit is already paid or a bank transfer is still clearing.
     setPaymentLinkLoading(true);
     try {
-      const response = await fetch(`/api/stripe/quote/${quote.id}/payment-link`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ 
-          selectedOption,
-          signatureImage: signature,
-          signerName: printedName.trim(),
-        }),
+      const reply = await staffTakePayment("quote", quote.id, {
+        selectedOption,
+        signatureImage: signature,
+        signerName: printedName.trim(),
+        via: "field",
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to create payment link");
+      if (reply?.status) {
+        queryClient.setQueryData(staffPayKey("quote", quote.id), (prev: any) =>
+          prev ? { ...prev, status: reply.status } : { status: reply.status, payPageUrl: null, history: [] },
+        );
       }
-      
-      // Open Stripe payment page in new tab (avoids Replit webview issues)
-      if (data.paymentLinkUrl) {
-        window.open(data.paymentLinkUrl, '_blank');
-      }
-    } catch (error: any) {
-      toast({ 
-        title: "Payment Error", 
-        description: error.message || "Failed to generate payment link", 
-        variant: "destructive" 
-      });
     } finally {
       setPaymentLinkLoading(false);
     }
@@ -876,6 +840,23 @@ export default function MobileQuotePresent() {
                           The quote has been accepted. The remaining balance will be due upon completion.
                         </p>
                       </div>
+                    ) : depositState === "processing" ? (
+                      <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center" data-testid="deposit-processing">
+                        <h4 className="font-semibold text-amber-900">
+                          Bank transfer received{depositAttempt ? ` — ${centsToMoney(depositAttempt.amountCents)}` : ""}
+                        </h4>
+                        <p className="mt-1 text-sm text-amber-800">
+                          It clears in 3 to 5 business days. <span className="font-semibold">Do not collect again.</span> The quote is accepted when it clears.
+                        </p>
+                      </div>
+                    ) : depositState === "confirming" ? (
+                      <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-center" data-testid="deposit-confirming">
+                        <div className="flex items-center justify-center gap-2">
+                          <Loader2 className="h-5 w-5 text-blue-700 animate-spin" />
+                          <span className="text-blue-800 font-medium">Confirming the payment…</span>
+                        </div>
+                        <p className="mt-1 text-sm text-blue-800">This updates by itself. Do not collect again.</p>
+                      </div>
                     ) : (
                       <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center">
                         <div className="flex items-center justify-center gap-2 mb-2">
@@ -896,15 +877,21 @@ export default function MobileQuotePresent() {
                             {paymentLinkLoading ? (
                               <>
                                 <Loader2 className="h-5 w-5 mr-2 animate-spin" />
-                                Generating Payment Link...
+                                Opening secure checkout…
                               </>
                             ) : (
                               <>
                                 <CreditCard className="h-5 w-5 mr-2" />
-                                Pay Deposit via Stripe
+                                {depositState === "checkout_open" ? "Reopen Deposit Checkout" : "Pay Deposit via Stripe"}
                               </>
                             )}
                           </Button>
+                          {depositState === "checkout_open" && (
+                            <p className="text-xs text-amber-700" data-testid="deposit-checkout-open">
+                              <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
+                              Checkout is open in another tab. Waiting for the payment; it can only be paid once.
+                            </p>
+                          )}
                           
                           <div className="flex items-center gap-3 my-2">
                             <div className="flex-1 h-px bg-amber-300" />

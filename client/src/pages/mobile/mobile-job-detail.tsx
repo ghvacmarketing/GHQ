@@ -74,6 +74,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { useToast } from "@/hooks/use-toast";
 import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_STAFF_MESSAGE } from "@shared/online-payments";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { isRecordDeclined, recordInvoicePayment, staffTakePayment } from "@/components/payments/staff-payment";
 import { queueMutation, usePendingNotes } from "@/lib/offline-queue";
 import { markSkipEntrance, skipEntranceOnce, usePushEntrance } from "@/lib/page-transitions";
 
@@ -1647,7 +1648,7 @@ function InvoiceTab({
   // Record payment mutation
   const recordPaymentMutation = useMutation({
     mutationFn: async (data: { invoiceId: string; amountPaid: number; paymentMethod: string; paymentReference?: string }) => {
-      const response = await apiRequest("POST", `/api/crm/invoices/${data.invoiceId}/pay`, {
+      const response = await recordInvoicePayment(data.invoiceId, {
         amountPaid: data.amountPaid,
         paymentMethod: data.paymentMethod,
         paymentReference: data.paymentReference,
@@ -1668,6 +1669,7 @@ function InvoiceTab({
       setPaymentReference("");
     },
     onError: (error: Error) => {
+      if (isRecordDeclined(error)) return;
       toast({ title: "Error", description: error.message || "Failed to record payment", variant: "destructive" });
     },
   });
@@ -1692,32 +1694,14 @@ function InvoiceTab({
       return;
     }
     
+    // Opens the single-use checkout for this invoice. The server refuses if
+    // it is already paid or a bank transfer is still clearing.
     setGeneratingPaymentLinkForInvoice(invoice.id);
     try {
-      const response = await fetch(`/api/stripe/invoice/${invoice.id}/payment-link`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-      });
-      
-      const result = await response.json();
-      
-      if (!response.ok) {
-        throw new Error(result.error || "Failed to create payment link");
-      }
-      
-      if (result.paymentLinkUrl) {
-        window.open(result.paymentLinkUrl, '_blank');
-      } else {
-        throw new Error("No payment link received");
-      }
-    } catch (error: any) {
-      toast({ 
-        title: "Error", 
-        description: error.message || "Failed to create payment link", 
-        variant: "destructive" 
-      });
+      await staffTakePayment("invoice", invoice.id, { method: "card", via: "field" });
+    } finally {
       setGeneratingPaymentLinkForInvoice(null);
+      queryClient.invalidateQueries({ queryKey: ["/api/crm/invoices", { workOrderId: workOrder.id }] });
     }
   };
 

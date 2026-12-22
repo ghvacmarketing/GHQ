@@ -109,7 +109,7 @@ import { registerEsignRoutes } from "./esign-routes";
 import { registerInstallPlannerRoutes } from "./install-planner-routes";
 import { registerPortalAccountRoutes } from "./portal-account-routes";
 import stripePaymentsRouter from "./stripe-payments";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import paymentsRouter from "./payments/routes";
 import { getMessagingAdapter } from "./services/messaging/adapters";
 import { textlineClient } from "./textlineClient";
 import { autoSyncCustomer, autoSyncInvoice, autoVoidInvoice, autoDeleteInvoice, autoSyncPayment } from "./services/quickbooksService";
@@ -789,6 +789,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Register Stripe payment routes
   app.use(stripePaymentsRouter);
+  // Online payments: single-use checkouts + the one recorder (server/payments/)
+  app.use(paymentsRouter);
 
   // Enforce a server-side credential on the legacy /api routes defined below.
   // (Object-storage, e-sign, Stripe routers above keep their own auth.)
@@ -20581,6 +20583,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
           .where(eq(crmWorkOrders.id, existingInvoice.workOrderId));
       }
       
+      // Close any online checkout the customer still has open. A bank transfer
+      // already in flight can't be stopped: when it clears, the recorder finds
+      // no invoice and refunds it.
+      try {
+        const { closeOpenCheckouts } = await import("./payments/core");
+        await closeOpenCheckouts("invoice", existingInvoice.id);
+      } catch (payErr) {
+        console.error(`[Invoice] Failed to close online checkout for deleted invoice:`, payErr);
+      }
+
       // Deactivate Stripe payment link if it exists
       if (existingInvoice.stripePaymentLinkId) {
         try {
@@ -20742,7 +20754,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // POST /api/crm/invoices/:id/pay - Mark invoice as paid (with payment details)
   app.post("/api/crm/invoices/:id/pay", requireCrmTechOrAbove, async (req, res) => {
     try {
-      const user = getCurrentCrmUser(req);
+      const user = await getCurrentCrmUser(req);
       if (!user) {
         return res.status(401).json({ message: "Unauthorized" });
       }
@@ -20765,29 +20777,63 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!amountPaid || parseFloat(amountPaid) <= 0) {
         return res.status(400).json({ message: "amountPaid is required and must be positive" });
       }
-      
-      const totalAmount = parseFloat(invoice.total || "0");
-      const previouslyPaid = parseFloat(invoice.amountPaid || "0");
+
+      // Double-payment guard: before recording cash / a check, close any
+      // online checkout the customer still has open for this invoice, and
+      // stop if an online payment already landed or is in flight.
+      const { closeOpenCheckouts } = await import("./payments/core");
+      const online = await closeOpenCheckouts("invoice", invoice.id);
+      if (online.state === "paid") {
+        return res.status(409).json({
+          code: "paid_online",
+          message: "This invoice was just paid online. No payment was recorded. Refresh to see it.",
+        });
+      }
+      if (online.state === "unsure") {
+        return res.status(503).json({
+          code: "online_unsure",
+          message: "The customer has an online checkout open and GHQ couldn't confirm whether it was paid. Try again in a minute.",
+        });
+      }
+      if (online.state === "processing" && req.body?.confirmBankTransferInFlight !== true) {
+        const amount = ((online.attempt?.amountCents || 0) / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+        return res.status(409).json({
+          code: "bank_transfer_processing",
+          amount,
+          message: `A bank transfer of ${amount} is already processing for this invoice. If you record this payment too, the customer will have paid twice; the bank transfer will be refunded automatically when it clears.`,
+        });
+      }
+
       const paidAmount = parseFloat(amountPaid);
-      const totalPaid = previouslyPaid + paidAmount;
-      const balanceDue = Math.max(0, totalAmount - totalPaid);
-      
-      // Determine status based on whether balance is fully paid
-      // If fully paid, set to "paid"; if partial payment made, set to "partial"
-      const newStatus = balanceDue <= 0.01 ? "paid" as const : "partial" as const;
-      
-      const [updatedInvoice] = await db.update(crmInvoices)
-        .set({ 
-          status: newStatus,
-          amountPaid: totalPaid.toFixed(2),
-          balanceDue: balanceDue.toFixed(2),
-          paidAt: balanceDue <= 0.01 ? new Date() : null,
-          paymentMethod: paymentMethod || null,
-          paymentReference: paymentReference || null,
-          updatedAt: new Date()
-        })
-        .where(eq(crmInvoices.id, req.params.id))
-        .returning();
+      // Read and update under a row lock, so an online payment landing at the
+      // same moment is never overwritten.
+      const recorded = await db.transaction(async (tx) => {
+        const [fresh] = await tx.select().from(crmInvoices).where(eq(crmInvoices.id, req.params.id)).for("update");
+        if (!fresh || fresh.status === "paid" || fresh.status === "void") return null;
+        const totalAmount = parseFloat(fresh.total || "0");
+        const previouslyPaid = parseFloat(fresh.amountPaid || "0");
+        const totalPaid = previouslyPaid + paidAmount;
+        const balanceDue = Math.max(0, totalAmount - totalPaid);
+        // If fully paid, set to "paid"; if partial payment made, set to "partial"
+        const newStatus = balanceDue <= 0.01 ? "paid" as const : "partial" as const;
+        const [updated] = await tx.update(crmInvoices)
+          .set({ 
+            status: newStatus,
+            amountPaid: totalPaid.toFixed(2),
+            balanceDue: balanceDue.toFixed(2),
+            paidAt: balanceDue <= 0.01 ? new Date() : null,
+            paymentMethod: paymentMethod || null,
+            paymentReference: paymentReference || null,
+            updatedAt: new Date()
+          })
+          .where(eq(crmInvoices.id, req.params.id))
+          .returning();
+        return { updated, totalPaid, balanceDue, newStatus };
+      });
+      if (!recorded) {
+        return res.status(409).json({ code: "paid_online", message: "This invoice was just paid. No payment was recorded. Refresh to see it." });
+      }
+      const { updated: updatedInvoice, totalPaid, balanceDue, newStatus } = recorded;
       
       // Sync invoice and payment to QuickBooks
       autoSyncInvoice(updatedInvoice.id);
@@ -21345,6 +21391,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
           .where(eq(crmWorkOrders.id, invoice.workOrderId));
       }
       
+      // Close any online checkout the customer still has open. A bank transfer
+      // already in flight can't be stopped: when it clears, the recorder sees
+      // the void and refunds it.
+      try {
+        const { closeOpenCheckouts } = await import("./payments/core");
+        await closeOpenCheckouts("invoice", invoice.id);
+      } catch (payErr) {
+        console.error(`[Invoice] Failed to close online checkout for voided invoice:`, payErr);
+      }
+
       // Deactivate Stripe payment link if it exists
       if (invoice.stripePaymentLinkId) {
         try {
@@ -32530,29 +32586,24 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
   // Public Invoice Payment Link Tracking
   // ============================================================================
   
-  // Track click on invoice payment link and redirect to Stripe
+  // Track a click on an emailed / texted pay link, then send the customer to
+  // GHQ's own invoice page. It never forwards to the payment processor: the
+  // page shows whether the invoice is paid, processing or payable, and only
+  // the page can open a (single-use) checkout.
   app.get("/api/public/invoice/:invoiceId/pay", async (req, res) => {
     try {
-      // Kill switch (shared/online-payments.ts): never forward to Stripe while off.
-      if (!ONLINE_PAYMENTS_ENABLED) {
-        return res.status(503).type("text/plain").send(ONLINE_PAYMENTS_OFF_MESSAGE);
-      }
       const { invoiceId } = req.params;
       
       // Get the invoice
       const [invoice] = await db.select().from(crmInvoices).where(eq(crmInvoices.id, invoiceId));
-      if (!invoice) {
+      if (!invoice || invoice.status === "draft") {
         return res.status(404).send("Invoice not found");
       }
-      
-      // Check if invoice has a stored Stripe payment link URL
-      // For legacy invoices without stored URL, show a friendly error
-      if (!invoice.stripePaymentLinkUrl) {
-        // If the invoice has a stripePaymentLinkId, the admin can regenerate the link
-        if (invoice.stripePaymentLinkId) {
-          console.log(`[InvoicePaymentClick] Invoice ${invoice.invoiceNumber} has legacy payment link ID but no URL stored`);
-        }
-        return res.status(400).send("Payment link expired or not available. Please contact us for a new payment link.");
+
+      let viewToken = invoice.viewToken;
+      if (!viewToken) {
+        const { nanoid } = await import("nanoid");
+        viewToken = nanoid(8);
       }
       
       // Track the click - increment payment link click count and update last clicked timestamp
@@ -32561,6 +32612,7 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
       
       await db.update(crmInvoices)
         .set({
+          viewToken,
           paymentLinkClickCount: currentClickCount + 1,
           lastPaymentLinkClickedAt: now,
           updatedAt: now,
@@ -32587,8 +32639,7 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
       
       console.log(`[InvoicePaymentClick] Invoice ${invoice.invoiceNumber} payment link clicked (click #${currentClickCount + 1})`);
       
-      // Redirect to the Stripe payment link
-      res.redirect(invoice.stripePaymentLinkUrl);
+      res.redirect(`/i/${viewToken}`);
     } catch (error) {
       console.error("Error tracking invoice payment link click:", error);
       res.status(500).send("An error occurred");

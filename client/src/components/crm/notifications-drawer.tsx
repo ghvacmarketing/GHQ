@@ -56,6 +56,13 @@ function getEntityUrl(entityType: string | null, entityId: string | null): strin
       return `/crm/projects/${entityId}`;
     case "work_order":
       return `/crm/work-orders/${entityId}`;
+    // Payment alerts (server/payments/notices.ts) open what was paid.
+    case "invoice":
+      return `/crm/invoices/${entityId}`;
+    case "quote":
+      return `/crm/quotes/${entityId}`;
+    case "signature_document":
+      return `/crm/esign/${entityId}`;
     case "call_log":
       return `/crm/phone?log=${entityId}`;
     case "call_log_task":

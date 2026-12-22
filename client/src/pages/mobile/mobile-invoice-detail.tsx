@@ -16,6 +16,7 @@ import {
   Tag,
   CreditCard,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   Ban,
@@ -54,6 +55,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
 import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_STAFF_MESSAGE } from "@shared/online-payments";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { fetchStaffPayView, isRecordDeclined, recordInvoicePayment, staffPayBlock, staffPayKey, useStaffPayment } from "@/components/payments/staff-payment";
+import { centsToMoney } from "@shared/payment-status";
 import MobileShell from "./mobile-shell";
 import type { CrmInvoice, CrmInvoiceLineItem, CrmUser } from "@shared/schema";
 
@@ -129,6 +132,12 @@ export default function MobileInvoiceDetail() {
     refetchInterval: paymentLinkUrl ? 4000 : false,
   });
 
+  // Where the online payment stands while the sheet is up (checkout opened,
+  // bank transfer submitted), straight from the server.
+  const { data: payView } = useStaffPayment("invoice", id, { enabled: !!paymentLinkUrl, watch: !!paymentLinkUrl });
+  const sheetPayState = payView?.status.state;
+  const sheetAttempt = payView?.status.attempt;
+
   // Render the payment link as a QR code whenever the sheet opens.
   useEffect(() => {
     if (!paymentLinkUrl) { setQrDataUrl(null); return; }
@@ -199,7 +208,7 @@ export default function MobileInvoiceDetail() {
 
   const recordPaymentMutation = useMutation({
     mutationFn: async (data: { amountPaid: number; paymentMethod: string; paymentReference?: string }) => {
-      const response = await apiRequest("POST", `/api/crm/invoices/${id}/pay`, {
+      const response = await recordInvoicePayment(id!, {
         amountPaid: data.amountPaid,
         paymentMethod: data.paymentMethod,
         paymentReference: data.paymentReference,
@@ -217,6 +226,7 @@ export default function MobileInvoiceDetail() {
       setPaymentReference("");
     },
     onError: (error: Error) => {
+      if (isRecordDeclined(error)) return;
       toast({ title: "Error", description: error.message || "Failed to record payment", variant: "destructive" });
     },
   });
@@ -296,27 +306,21 @@ export default function MobileInvoiceDetail() {
     
     setIsGeneratingPaymentLink(true);
     try {
-      const response = await fetch(`/api/stripe/invoice/${id}/payment-link`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-      });
-      
-      const result = await response.json();
-      
-      if (!response.ok) {
-        throw new Error(result.error || "Failed to create payment link");
+      // The QR code and link point at GHQ's own page for this invoice. That
+      // page decides what can be paid, once; no processor link is handed out.
+      const view = await fetchStaffPayView("invoice", id);
+      queryClient.setQueryData(staffPayKey("invoice", id), view);
+      const block = staffPayBlock(view.status);
+      if (block) {
+        toast({ title: block.title, description: block.description });
+        return;
       }
-      
-      if (result.paymentLinkUrl) {
-        setPaymentLinkUrl(result.paymentLinkUrl);
-      } else {
-        throw new Error("No payment link received");
-      }
+      if (!view.payPageUrl) throw new Error("This invoice has no customer page yet. Send or finalize it first.");
+      setPaymentLinkUrl(view.payPageUrl);
     } catch (error: any) {
       toast({
         title: "Error",
-        description: error.message || "Failed to create payment link",
+        description: error.message || "Couldn't open the payment page",
         variant: "destructive"
       });
     } finally {
@@ -976,6 +980,21 @@ export default function MobileInvoiceDetail() {
                   Done
                 </Button>
               </div>
+            ) : sheetPayState === "processing" ? (
+              <div className="flex flex-col items-center gap-3 py-10 text-center" data-testid="payment-sheet-processing">
+                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-amber-100">
+                  <Clock className="h-9 w-9 text-amber-600" />
+                </span>
+                <p className="text-xl font-bold text-amber-700">
+                  Bank transfer received{sheetAttempt ? ` — ${centsToMoney(sheetAttempt.amountCents)}` : ""}
+                </p>
+                <p className="text-sm text-slate-600">
+                  It clears in 3 to 5 business days. <span className="font-semibold">Do not collect again.</span>
+                </p>
+                <Button className="mt-2 min-h-[48px] w-full" onClick={() => setPaymentLinkUrl(null)}>
+                  Done
+                </Button>
+              </div>
             ) : (
               <div className="space-y-4 pt-4">
                 <div className="text-center">
@@ -995,11 +1014,15 @@ export default function MobileInvoiceDetail() {
 
                 <p className="text-center text-sm text-slate-600">
                   Have the customer scan this with their phone camera —<br />
-                  they can pay with Apple Pay, Google Pay, or card.
+                  they pay by card or bank transfer. It can only be paid once.
                 </p>
-                <p className="text-center text-xs text-slate-400">
+                <p className="text-center text-xs text-slate-400" data-testid="payment-sheet-watching">
                   <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
-                  Watching for payment — this screen updates automatically.
+                  {sheetPayState === "checkout_open"
+                    ? "The customer has opened the secure checkout. Waiting for them to finish."
+                    : sheetPayState === "confirming"
+                      ? "Confirming the payment with the processor…"
+                      : "Watching for payment — this screen updates automatically."}
                 </p>
 
                 <div className="space-y-2">

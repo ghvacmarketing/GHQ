@@ -2338,6 +2338,97 @@ export const crmPayments = pgTable("crm_payments", {
 });
 
 // =============================================
+// ONLINE PAYMENT ATTEMPTS (the double-payment guard)
+// =============================================
+// One row per online checkout GHQ hands out. Three things make a second
+// payment for the same thing impossible:
+//   1. a partial UNIQUE index (see runPaymentAttemptsMigration in
+//      server/index.ts) allows only ONE live attempt per target at a time;
+//   2. each attempt is a single-use Stripe Checkout Session, never a reusable
+//      Payment Link;
+//   3. every "it's paid" signal (webhook, return page, background check) goes
+//      through one recorder (server/payments/core.ts) that applies an attempt
+//      to its target exactly once (appliedAt).
+// The table is provider-neutral on purpose so a processor swap keeps the guard.
+export const paymentTargetTypeEnum = ["invoice", "quote_deposit", "esign_deposit"] as const;
+export type PaymentTargetType = typeof paymentTargetTypeEnum[number];
+
+// creating -> open -> (processing ->) succeeded | failed | expired | canceled
+// "processing" = a bank transfer (ACH) was submitted and is clearing.
+export const paymentAttemptStatusEnum = ["creating", "open", "processing", "succeeded", "failed", "expired", "canceled"] as const;
+export type PaymentAttemptStatus = typeof paymentAttemptStatusEnum[number];
+/** Statuses that block a new checkout for the same target. */
+export const LIVE_PAYMENT_ATTEMPT_STATUSES: PaymentAttemptStatus[] = ["creating", "open", "processing"];
+
+export type PaymentAttemptMeta = {
+  label?: string;              // "Invoice #1042", "Deposit for Quote #Q-118"
+  selectedOption?: string | null;
+  depositPercentage?: number;
+  quoteTotal?: number;
+  legacy?: boolean;            // adopted from a pre-ledger Stripe session
+  legacyPaymentLinkId?: string | null;
+};
+
+export const paymentAttempts = pgTable("payment_attempts", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  targetType: text("target_type").$type<PaymentTargetType>().notNull(),
+  targetId: varchar("target_id").notNull(),
+  provider: text("provider").notNull().default("stripe"),
+  method: text("method").$type<"card" | "ach">().notNull(),
+  status: text("status").$type<PaymentAttemptStatus>().notNull().default("creating"),
+  // Money, in cents. amount = base + surcharge. `base` is what counts toward
+  // the invoice balance / contract deposit; the surcharge is the card fee.
+  amountCents: integer("amount_cents").notNull(),
+  baseCents: integer("base_cents").notNull(),
+  surchargeCents: integer("surcharge_cents").notNull().default(0),
+  currency: text("currency").notNull().default("usd"),
+  providerSessionId: text("provider_session_id"),
+  providerPaymentIntentId: text("provider_payment_intent_id"),
+  checkoutUrl: text("checkout_url"),
+  expiresAt: timestamp("expires_at"),
+  // Who started it: "public" (customer page), "portal", "esign", "crm", "field", "legacy"
+  via: text("via").notNull().default("public"),
+  createdById: varchar("created_by_id"),
+  meta: json("meta").$type<PaymentAttemptMeta>(),
+  payerEmail: text("payer_email"),
+  pmBrand: text("pm_brand"),
+  pmLast4: text("pm_last4"),
+  paidAt: timestamp("paid_at"),
+  failedAt: timestamp("failed_at"),
+  failureReason: text("failure_reason"),
+  // Set once, in the same transaction that updates the target.
+  appliedAt: timestamp("applied_at"),
+  appliedCents: integer("applied_cents"),
+  // Follow-ups (QuickBooks, automations, alerts, receipts) done after apply.
+  sideEffectsAt: timestamp("side_effects_at"),
+  // The payment landed on something already paid (fully or partly) another way.
+  duplicate: boolean("duplicate").notNull().default(false),
+  duplicateReason: text("duplicate_reason"),
+  // Refunds: owed by the duplicate guard, or seen on Stripe.
+  refundDueCents: integer("refund_due_cents").notNull().default(0),
+  refundedCents: integer("refunded_cents").notNull().default(0),
+  refundId: text("refund_id"),
+  refundError: text("refund_error"),
+  refundTries: integer("refund_tries").notNull().default(0),
+  refundedAt: timestamp("refunded_at"),
+  // Background reconciliation bookkeeping.
+  nextCheckAt: timestamp("next_check_at"),
+  lastCheckedAt: timestamp("last_checked_at"),
+  checkError: text("check_error"),
+  // Which customer notices went out: "started" | "paid" | "failed" | "refunded"
+  noticesSent: json("notices_sent").$type<string[]>(),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => ({
+  targetIdx: index("payment_attempts_target_idx").on(table.targetType, table.targetId),
+  statusIdx: index("payment_attempts_status_idx").on(table.status),
+  intentIdx: index("payment_attempts_intent_idx").on(table.providerPaymentIntentId),
+}));
+
+export type PaymentAttempt = typeof paymentAttempts.$inferSelect;
+export type InsertPaymentAttempt = typeof paymentAttempts.$inferInsert;
+
+// =============================================
 // NEW ACCOUNT + SITE + CONTACT MODEL
 // =============================================
 

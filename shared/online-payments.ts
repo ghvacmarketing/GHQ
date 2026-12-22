@@ -2,17 +2,56 @@
 // One flag, read by BOTH the server and the client bundle.
 //
 // false = customers and staff cannot start a Stripe payment anywhere:
-//   • the server refuses to create payment links (quote deposits, invoices,
-//     e-sign deposits) and refuses to redirect to stored ones
-//   • on boot the server deactivates payment links this app already issued
-//     and expires their open checkout sessions (server/stripeKillSwitch.ts)
+//   • the server refuses to create checkouts (quote deposits, invoices,
+//     e-sign deposits)
+//   • on boot the server expires any checkout a customer still has open
+//     (server/stripeKillSwitch.ts)
 //   • the pay buttons are replaced with a "call us" notice
-// The Stripe webhook and the verify-payment endpoints stay live on purpose,
-// so a payment that was already in flight still lands on the books.
+// The Stripe webhook, the confirm endpoints and the background reconciler
+// stay live on purpose, so a payment that was already in flight (a bank
+// transfer takes days to clear) still lands on the books.
 //
-// To turn online payments back on: set this to true and deploy. Links that
-// were deactivated stay dead; fresh ones are generated on demand.
-export const ONLINE_PAYMENTS_ENABLED = false;
+// To turn online payments back on: set ONLINE_PAYMENTS_SWITCH to true and
+// deploy. Old reusable payment links stay dead for good: since the
+// double-payment fix GHQ only hands out single-use checkouts (see
+// server/payments/core.ts), and the boot sweep retires any old link it finds.
+const ONLINE_PAYMENTS_SWITCH = false;
+
+// Bank transfers (ACH) have their own switch so go-live can be staged:
+// cards first, bank transfers once a few card payments have gone through.
+// Only read while the main switch is on.
+const ONLINE_ACH_SWITCH = true;
+
+/** Local test sandbox ONLY (npm run dev:local with PAYMENTS_SANDBOX=1 and
+ *  VITE_PAYMENTS_SANDBOX=1 in .env). It can never turn payments on in
+ *  production: the server check needs NODE_ENV !== "production" (and
+ *  server/payments/core.ts additionally refuses any non-test Stripe key),
+ *  and import.meta.env.DEV is false in every built client bundle. */
+function sandboxOverride(): boolean {
+  try {
+    if (
+      typeof process !== "undefined" &&
+      process.env &&
+      process.env.NODE_ENV !== "production" &&
+      process.env.PAYMENTS_SANDBOX === "1"
+    ) {
+      return true;
+    }
+  } catch {
+    /* no process in the browser */
+  }
+  try {
+    // Written out literally so Vite recognizes and fills in import.meta.env.
+    if (import.meta.env?.DEV && import.meta.env?.VITE_PAYMENTS_SANDBOX === "1") return true;
+  } catch {
+    /* no import.meta.env on the server */
+  }
+  return false;
+}
+
+export const PAYMENTS_SANDBOX = sandboxOverride();
+export const ONLINE_PAYMENTS_ENABLED: boolean = ONLINE_PAYMENTS_SWITCH || PAYMENTS_SANDBOX;
+export const ONLINE_ACH_ENABLED: boolean = ONLINE_PAYMENTS_ENABLED && ONLINE_ACH_SWITCH;
 
 export const OFFICE_PHONE = "(706) 826-0644";
 

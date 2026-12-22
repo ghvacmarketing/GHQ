@@ -87,6 +87,7 @@ import { useToast } from "@/hooks/use-toast";
 import { format } from "date-fns";
 import type { CrmUser, CrmCustomer, CrmJob, CrmInvoice, CrmInvoiceLineItem, CrmInvoiceStatus, CrmPayment, InvoiceEmailLog } from "@shared/schema";
 import { PaymentLinkButton } from "@/components/stripe-payment-link-button";
+import { StaffPaymentStatus, isRecordDeclined, recordInvoicePayment } from "@/components/payments/staff-payment";
 import RichTextEditor, { RichTextDisplay } from "@/components/rich-text-editor";
 
 type InvoiceDetailWithItems = CrmInvoice & {
@@ -197,7 +198,7 @@ export default function CrmInvoiceDetail() {
 
   const payMutation = useMutation({
     mutationFn: async (data: { amountPaid: string; paymentMethod: string; paymentReference?: string }) => {
-      const res = await apiRequest("POST", `/api/crm/invoices/${invoiceId}/pay`, data);
+      const res = await recordInvoicePayment(invoiceId!, data);
       if (!res.ok) {
         const errData = await res.json();
         throw new Error(errData.message || "Failed to record payment");
@@ -215,6 +216,7 @@ export default function CrmInvoiceDetail() {
       setPaymentNotes("");
     },
     onError: (error: Error) => {
+      if (isRecordDeclined(error)) return;
       toast({ title: "Failed to record payment", description: error.message, variant: "destructive" });
     },
   });
@@ -1072,6 +1074,16 @@ export default function CrmInvoiceDetail() {
                 </span>
               </div>
             </div>
+            {/* Where any online payment stands, with every attempt listed */}
+            {status !== "draft" && (
+              <StaffPaymentStatus
+                kind="invoice"
+                id={invoice.id}
+                showHistory
+                className="mt-3"
+                refreshKeys={[["/api/crm/invoices", invoiceId], ["/api/crm/invoices"]]}
+              />
+            )}
           </CardContent>
         </Card>
 

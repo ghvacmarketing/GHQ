@@ -1,15 +1,12 @@
-import { useState, useEffect } from "react";
 import { useParams } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { useToast } from "@/hooks/use-toast";
-import { CheckCircle2, FileText, AlertCircle, Loader2, CreditCard, Landmark, MapPin, Calendar } from "lucide-react";
-import { surchargeFor, surchargeLabel } from "@shared/payment-fees";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { FileText, AlertCircle, CreditCard, MapPin, Calendar } from "lucide-react";
+import { PaymentStatusPanel } from "@/components/payments/payment-status-panel";
+import { payEndpoints, usePayment } from "@/lib/payments";
 import type { CrmInvoice, CrmInvoiceLineItem } from "@shared/schema";
 import ghvacLogo from "@assets/ghvac-logo.png";
 
@@ -51,57 +48,15 @@ function formatDate(dateString: string | Date | null | undefined): string {
 const statusConfig: Record<string, { label: string; className: string }> = {
   paid: { label: "Paid", className: "bg-green-100 text-green-700 border-green-200" },
   sent: { label: "Pending", className: "bg-amber-100 text-amber-700 border-amber-200" },
+  viewed: { label: "Pending", className: "bg-amber-100 text-amber-700 border-amber-200" },
+  partial: { label: "Partially paid", className: "bg-amber-100 text-amber-700 border-amber-200" },
+  processing: { label: "Payment processing", className: "bg-amber-100 text-amber-700 border-amber-200" },
   draft: { label: "Draft", className: "bg-slate-100 text-slate-700 border-slate-200" },
   void: { label: "Void", className: "bg-red-100 text-red-700 border-red-200" },
 };
 
-function InvoicePaid({ invoice }: { invoice: CrmInvoice & { customerName?: string } }) {
-  return (
-    <div className="min-h-screen bg-slate-50 py-8 px-4">
-      <div className="max-w-2xl mx-auto">
-        <div className="text-center mb-8">
-          <BrandLogo />
-        </div>
-
-        <Card className="shadow-lg">
-          <CardContent className="py-12 text-center">
-            <div className="w-16 h-16 mx-auto mb-4 bg-green-100 rounded-full flex items-center justify-center">
-              <CheckCircle2 className="h-10 w-10 text-green-600" />
-            </div>
-            <h2 className="text-2xl font-bold text-slate-900 mb-2">Invoice Paid!</h2>
-            
-            <p className="text-slate-600 mb-4">
-              Invoice #{invoice.invoiceNumber} has been paid in full
-              {invoice.paidAt && ` on ${formatDate(invoice.paidAt)}`}.
-            </p>
-            
-            <div className="bg-green-50 border border-green-200 rounded-lg p-4 mb-4">
-              <div className="space-y-1 text-sm text-green-700">
-                <p>Amount Paid: <strong>{formatCurrency(invoice.amountPaid)}</strong></p>
-                {invoice.paymentMethod && (
-                  <p>Payment Method: {invoice.paymentMethod}</p>
-                )}
-              </div>
-            </div>
-            
-            <p className="text-sm text-slate-500">
-              Thank you for your payment! If you have questions, please contact us at (706) 826-0644.
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-    </div>
-  );
-}
-
 export default function PublicInvoiceView() {
   const { token } = useParams<{ token: string }>();
-  const { toast } = useToast();
-  const [isGeneratingPayment, setIsGeneratingPayment] = useState(false);
-  const [paymentError, setPaymentError] = useState<string | null>(null);
-  const [paymentVerified, setPaymentVerified] = useState(false);
-  const [isVerifying, setIsVerifying] = useState(false);
-
   const { data, isLoading, error, refetch } = useQuery<PublicInvoiceData>({
     queryKey: ["/api/public/invoices", token],
     queryFn: async () => {
@@ -118,62 +73,23 @@ export default function PublicInvoiceView() {
 
   const invoice = data?.invoice;
   const lineItems = data?.lineItems || [];
-  const statusInfo = invoice ? statusConfig[invoice.status] || statusConfig.sent : null;
 
-  const isPaymentSuccess = typeof window !== "undefined" && window.location.search.includes("payment=success");
-
-  useEffect(() => {
-    if (isPaymentSuccess && invoice?.id && invoice.status !== "paid" && !paymentVerified && !isVerifying) {
-      setIsVerifying(true);
-      fetch(`/api/stripe/invoice/${invoice.id}/verify-payment`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-      })
-        .then(res => res.json())
-        .then(result => {
-          if (result.success) {
-            setPaymentVerified(true);
-            refetch();
-            window.history.replaceState({}, '', window.location.pathname);
-          }
-        })
-        .catch(err => console.error("Payment verification error:", err))
-        .finally(() => setIsVerifying(false));
-    }
-  }, [isPaymentSuccess, invoice?.id, invoice?.status, paymentVerified, isVerifying, refetch]);
-
-  const handlePayNow = async (paymentMethod: "card" | "ach" = "card") => {
-    if (!invoice?.id) return;
-    setIsGeneratingPayment(true);
-    setPaymentError(null);
-    try {
-      const res = await fetch(`/api/stripe/invoice/${invoice.id}/payment-link`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentMethod }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.alreadyPaid) {
-          refetch();
-          setPaymentError("This invoice has already been paid.");
-        } else {
-          setPaymentError(data.error || "Failed to generate payment link");
-        }
-        return;
-      }
-      if (data.paymentLinkUrl) {
-        window.location.href = data.paymentLinkUrl;
-      } else {
-        setPaymentError("No payment link returned");
-      }
-    } catch (err) {
-      console.error('Error generating payment link:', err);
-      setPaymentError("Failed to generate payment link. Please try again.");
-    } finally {
-      setIsGeneratingPayment(false);
-    }
-  };
+  // Payment state comes from the server, never from the web address: the
+  // panel below shows Pay buttons only while paying is actually possible.
+  const pay = usePayment(token ? payEndpoints.invoice(token) : null, {
+    enabled: !!token,
+    onSettled: () => void refetch(),
+  });
+  const payState = pay.state;
+  const statusInfo = invoice
+    ? payState === "processing"
+      ? statusConfig.processing
+      : payState === "paid"
+        ? statusConfig.paid
+        : statusConfig[invoice.status] || statusConfig.sent
+    : null;
+  // Settled or in flight: say so before anything else on the page.
+  const panelOnTop = payState === "paid" || payState === "processing" || payState === "confirming" || pay.returning;
 
   if (isLoading) {
     return (
@@ -214,13 +130,6 @@ export default function PublicInvoiceView() {
     );
   }
 
-  if (invoice.status === "paid" && !isPaymentSuccess) {
-    return <InvoicePaid invoice={invoice} />;
-  }
-
-  const isPending = invoice.status === "sent" || invoice.status === "draft";
-  const balanceDue = parseFloat(invoice.balanceDue?.toString() || invoice.total?.toString() || "0");
-
   return (
     <div className="min-h-screen bg-slate-50 py-8 px-4">
       <div className="max-w-2xl mx-auto">
@@ -228,25 +137,7 @@ export default function PublicInvoiceView() {
           <BrandLogo />
         </div>
 
-        {isPaymentSuccess && (
-          <Card className="shadow-lg border-0 border-l-4 border-l-green-500 bg-green-50 mb-6">
-            <CardContent className="p-6">
-              <div className="flex items-center gap-4">
-                <div className="p-3 bg-green-100 rounded-full">
-                  <CheckCircle2 className="h-8 w-8 text-green-600" />
-                </div>
-                <div>
-                  <h2 className="text-xl font-bold text-green-800">
-                    Payment Successful!
-                  </h2>
-                  <p className="text-green-700">
-                    Thank you for your payment. A confirmation email will be sent shortly.
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        )}
+        {panelOnTop && <PaymentStatusPanel pay={pay} className="mb-6" />}
 
         <Card className="shadow-lg border-0">
           <CardHeader className="pb-4">
@@ -415,63 +306,10 @@ export default function PublicInvoiceView() {
               </>
             )}
 
-            {isPending && balanceDue > 0 && (
+            {!panelOnTop && invoice.status !== "draft" && invoice.status !== "void" && (
               <>
                 <Separator />
-                {!ONLINE_PAYMENTS_ENABLED ? (
-                  <div
-                    className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-center text-sm text-amber-800"
-                    data-testid="notice-online-payments-off"
-                  >
-                    {ONLINE_PAYMENTS_OFF_MESSAGE}
-                  </div>
-                ) : (
-                <div className="space-y-4">
-                  {paymentError && (
-                    <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-sm text-red-700">
-                      {paymentError}
-                    </div>
-                  )}
-                  {/* Method choice: bank transfer is free; cards carry the
-                      3% convenience fee, disclosed up front and itemized on
-                      the Stripe page and the invoice. */}
-                  <Button
-                    onClick={() => handlePayNow("ach")}
-                    disabled={isGeneratingPayment}
-                    className="w-full text-white py-6 text-lg"
-                    style={{ backgroundColor: BRAND_COLOR }}
-                  >
-                    {isGeneratingPayment ? (
-                      <>
-                        <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-                        Generating Payment Link...
-                      </>
-                    ) : (
-                      <>
-                        <Landmark className="mr-2 h-5 w-5" />
-                        Pay by Bank Transfer - {formatCurrency(balanceDue)}
-                      </>
-                    )}
-                  </Button>
-                  <Button
-                    onClick={() => handlePayNow("card")}
-                    disabled={isGeneratingPayment}
-                    variant="outline"
-                    className="w-full py-6 text-lg"
-                    style={{ borderColor: BRAND_COLOR, color: BRAND_COLOR }}
-                  >
-                    <CreditCard className="mr-2 h-5 w-5" />
-                    Pay by Card - {formatCurrency(balanceDue + surchargeFor("card", balanceDue))}
-                  </Button>
-                  <p className="text-center text-xs text-slate-500">
-                    Bank transfer has no fee. Card payments include a {surchargeLabel("card")} convenience fee
-                    ({formatCurrency(surchargeFor("card", balanceDue))}).
-                  </p>
-                  <p className="text-xs text-center text-slate-500">
-                    Secure payment powered by Stripe
-                  </p>
-                </div>
-                )}
+                <PaymentStatusPanel pay={pay} hideWhenUnavailable />
               </>
             )}
           </CardContent>

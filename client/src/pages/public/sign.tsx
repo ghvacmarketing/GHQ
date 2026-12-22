@@ -15,7 +15,9 @@ import { SignaturePad } from "@/components/esign/signature-pad";
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, PenTool, Type, Calendar, UserSquare, Hash, CheckCircle2, AlertCircle, FileSignature } from "lucide-react";
 import type { SignatureField } from "@shared/schema";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { PaymentStatusPanel } from "@/components/payments/payment-status-panel";
+import { payEndpoints, usePayment } from "@/lib/payments";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -108,38 +110,55 @@ export default function PublicSign() {
   // beforeunload guard doesn't warn on that (wanted) navigation.
   const leavingForPaymentRef = useRef(false);
 
-  // Deposit payment (only after signing). depositPaid is seeded from the
-  // server and flipped when we return from a successful Stripe checkout.
-  const [depositPaid, setDepositPaid] = useState(false);
-  useEffect(() => {
-    if (data?.deposit?.paid) setDepositPaid(true);
-  }, [data]);
+  // Deposit payment (only after signing). Where the deposit stands comes
+  // from the server (client/src/lib/payments.ts), never from the web address:
+  // paid, checkout open, confirming, or payable. Pay is offered only while
+  // the server says a checkout may be started or resumed.
+  const depositOn = !!data?.deposit?.enabled;
+  const pay = usePayment(token && depositOn ? payEndpoints.esign(token) : null, { enabled: !!token && depositOn });
+  const depositPaid = pay.state === "paid" || !!data?.deposit?.paid;
+  // Money is on its way or being confirmed: never offer Pay here.
+  const depositInFlight = !depositPaid && (pay.state === "processing" || pay.state === "confirming" || pay.returning);
+  const paymentsOff = pay.state === "off";
+  const [savingForPay, setSavingForPay] = useState(false);
+  const payBusy = savingForPay || pay.opening;
 
-  const payDeposit = useMutation({
-    mutationFn: async () => {
-      // Persist the drawn signatures first so nothing is lost across the
-      // redirect to Stripe, then request the payment link.
+  const payDeposit = async () => {
+    if (!token || payBusy || depositPaid || depositInFlight) return;
+    // Persist the drawn signatures first so nothing is lost across the trip
+    // to the checkout page.
+    setSavingForPay(true);
+    try {
       await apiRequest("POST", `/api/sign/${token}/save-draft`, { values });
-      // Online payments switched off: keep the signer's work, skip Stripe.
-      if (!ONLINE_PAYMENTS_ENABLED) return { paymentsOff: true };
-      const res = await apiRequest("POST", `/api/sign/${token}/payment-link`, {});
-      return res.json();
-    },
-    onSuccess: (r: any) => {
-      if (r?.paymentsOff) {
-        leavingForPaymentRef.current = true; // saved — don't warn on leaving
-        toast({
-          title: "Your signature is saved",
-          description: `A deposit is required to finish this document. ${ONLINE_PAYMENTS_OFF_MESSAGE}`,
-          duration: 20000,
-        });
-        return;
-      }
-      if (r?.paid) { setDepositPaid(true); return; }
-      if (r?.paymentLinkUrl) { leavingForPaymentRef.current = true; window.location.href = r.paymentLinkUrl; }
-    },
-    onError: (e: Error) => toast({ title: "Couldn't start payment", description: e.message, variant: "destructive" }),
-  });
+    } catch {
+      toast({
+        title: "Couldn't save your signature",
+        description: "Check your connection and try again. You have not been charged.",
+        variant: "destructive",
+      });
+      return;
+    } finally {
+      setSavingForPay(false);
+    }
+    leavingForPaymentRef.current = true; // saved: don't warn on leaving
+    // Online payments switched off: keep the signer's work, skip the checkout.
+    if (paymentsOff) {
+      toast({
+        title: "Your signature is saved",
+        description: `A deposit is required to finish this document. ${ONLINE_PAYMENTS_OFF_MESSAGE}`,
+        duration: 20000,
+      });
+      return;
+    }
+    const reply = await pay.startCheckout("card");
+    if (!reply?.url) leavingForPaymentRef.current = false; // still here
+  };
+
+  // Back from the checkout without leaving for good (Back button, or the
+  // checkout could not open): the leave-warning applies again.
+  useEffect(() => {
+    if (!pay.opening && !paymentsOff) leavingForPaymentRef.current = false;
+  }, [pay.opening, paymentsOff]);
 
   // Warn before leaving while the document is incomplete (unsigned or unpaid),
   // unless we're intentionally redirecting to Stripe to pay.
@@ -164,22 +183,6 @@ export default function PublicSign() {
     for (const f of data.fields) if (f.value) seed[f.id] = f.value as string;
     if (Object.keys(seed).length) setValues((prev) => ({ ...seed, ...prev }));
   }, [data]);
-
-  // Returning from Stripe (?paid=1): confirm and record the deposit.
-  useEffect(() => {
-    if (!token) return;
-    const sp = new URLSearchParams(window.location.search);
-    if (sp.get("paid") !== "1") return;
-    apiRequest("POST", `/api/sign/${token}/verify-payment`, {})
-      .then((r) => r.json())
-      .then((r: any) => {
-        if (r?.paid) {
-          setDepositPaid(true);
-          toast({ title: "Deposit received", description: "Thank you — your payment was successful." });
-        }
-      })
-      .catch(() => {});
-  }, [token]);
 
   const openField = (f: SignatureField) => {
     if (done || data?.alreadySigned) return;
@@ -248,39 +251,15 @@ export default function PublicSign() {
           </p>
 
           {dep?.enabled && (
-            <div className="mt-6 rounded-lg border bg-muted/30 p-5">
-              {depositPaid ? (
-                <div className="flex items-center justify-center gap-2 text-green-700">
-                  <CheckCircle2 className="h-5 w-5" />
-                  <span className="text-sm font-semibold">Deposit of ${dep.amount.toFixed(2)} paid — thank you!</span>
-                </div>
-              ) : (
-                <>
-                  <p className="text-sm text-muted-foreground">
-                    A deposit of{" "}
-                    <span className="font-semibold text-foreground">${dep.amount.toFixed(2)}</span>
-                    {dep.mode === "percent" && dep.percentage ? ` (${dep.percentage}% of the contract)` : ""} is due.
-                  </p>
-                  {!ONLINE_PAYMENTS_ENABLED ? (
-                    <p className="mt-3 text-sm font-medium text-amber-800" data-testid="notice-online-payments-off">
-                      {ONLINE_PAYMENTS_OFF_MESSAGE}
-                    </p>
-                  ) : (
-                    <>
-                      <Button
-                        onClick={() => payDeposit.mutate()}
-                        disabled={payDeposit.isPending}
-                        className="mt-3 w-full bg-[#711419] text-white hover:bg-[#5a1014]"
-                        data-testid="button-pay-deposit"
-                      >
-                        {payDeposit.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                        Pay deposit of ${dep.amount.toFixed(2)}
-                      </Button>
-                      <p className="mt-2 text-[11px] text-muted-foreground">Secure payment powered by Stripe.</p>
-                    </>
-                  )}
-                </>
+            <div className="mt-6 text-left">
+              {!depositPaid && !depositInFlight && (
+                <p className="mb-3 text-center text-sm text-muted-foreground">
+                  A deposit of{" "}
+                  <span className="font-semibold text-foreground">${dep.amount.toFixed(2)}</span>
+                  {dep.mode === "percent" && dep.percentage ? ` (${dep.percentage}% of the contract)` : ""} is due.
+                </p>
               )}
+              <PaymentStatusPanel pay={pay} />
             </div>
           )}
 
@@ -318,19 +297,31 @@ export default function PublicSign() {
                 </Button>
               );
             }
+            if (needsPay && depositInFlight) {
+              return (
+                <Button disabled className="text-white shrink-0" data-testid="button-deposit-in-flight">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  {pay.state === "processing" ? "Bank transfer processing" : "Confirming payment…"}
+                </Button>
+              );
+            }
             if (needsPay) {
               return (
                 <Button
-                  onClick={() => payDeposit.mutate()}
-                  disabled={payDeposit.isPending}
+                  onClick={() => void payDeposit()}
+                  disabled={payBusy || pay.loading}
                   style={{ backgroundColor: accent }}
                   className="text-white hover:opacity-90 shrink-0"
                   data-testid="button-pay-deposit-header"
                 >
-                  {payDeposit.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  {ONLINE_PAYMENTS_ENABLED
-                    ? `Pay deposit of $${data.deposit!.amount.toFixed(2)}`
-                    : "Save signature"}
+                  {payBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  {paymentsOff
+                    ? "Save signature"
+                    : pay.opening
+                      ? "Opening secure checkout…"
+                      : pay.state === "checkout_open"
+                        ? "Continue to checkout"
+                        : `Pay deposit of $${data.deposit!.amount.toFixed(2)}`}
                 </Button>
               );
             }
@@ -363,6 +354,20 @@ export default function PublicSign() {
         </div>
       )}
 
+      {/* Where the deposit stands, whenever there is something to say: money
+          in flight, a checkout left open, or a payment that did not go through. */}
+      {depositOn && !depositPaid && (depositInFlight || pay.state === "checkout_open" || (pay.state === "payable" && !!pay.status?.lastFailure)) && (
+        <div className="border-b border-slate-200 bg-white px-4 py-3">
+          <div className="mx-auto max-w-4xl">
+            <PaymentStatusPanel
+              pay={pay}
+              payDisabled={requiredRemaining > 0 || savingForPay}
+              onPay={() => void payDeposit()}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Helper banner */}
       <div className="bg-white/70 border-b border-slate-200 px-4 py-2 text-center text-xs text-slate-500">
         {requiredRemaining > 0
@@ -390,31 +395,35 @@ export default function PublicSign() {
                       // Payment button — clickable "Pay $X" placed on the doc.
                       if (f.type === "payment") {
                         const amount = data.deposit?.amount ?? 0;
-                        const canPay = requiredRemaining === 0 && !depositPaid;
+                        const canPay = requiredRemaining === 0 && !depositPaid && !depositInFlight;
                         return (
                           <button
                             key={f.id}
                             type="button"
-                            onClick={() => { if (canPay) payDeposit.mutate(); }}
-                            disabled={!canPay || payDeposit.isPending}
+                            onClick={() => { if (canPay) void payDeposit(); }}
+                            disabled={!canPay || payBusy}
                             className="absolute flex items-center justify-center gap-1 rounded-md text-[11px] font-semibold text-white shadow transition"
                             style={{
                               left: `${f.x * 100}%`, top: `${f.y * 100}%`,
                               width: `${f.width * 100}%`, height: `${f.height * 100}%`,
-                              backgroundColor: depositPaid ? "#16a34a" : "#711419",
-                              opacity: depositPaid || canPay ? 1 : 0.65,
+                              backgroundColor: depositPaid ? "#16a34a" : depositInFlight ? "#b45309" : "#711419",
+                              opacity: depositPaid || depositInFlight || canPay ? 1 : 0.65,
                               cursor: canPay ? "pointer" : "default",
                             }}
                             data-testid={`pay-field-${f.id}`}
                           >
-                            {payDeposit.isPending ? (
+                            {payBusy ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : depositPaid ? (
                               <><CheckCircle2 className="h-3.5 w-3.5" /> Paid</>
+                            ) : depositInFlight ? (
+                              pay.state === "processing" ? "Processing" : "Confirming…"
                             ) : requiredRemaining > 0 ? (
                               "Sign to pay"
-                            ) : !ONLINE_PAYMENTS_ENABLED ? (
+                            ) : paymentsOff ? (
                               "Call to pay"
+                            ) : pay.state === "checkout_open" ? (
+                              "Continue to pay"
                             ) : (
                               `Pay $${amount.toFixed(2)}`
                             )}

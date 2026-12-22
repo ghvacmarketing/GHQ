@@ -14,6 +14,8 @@ import { Label } from "@/components/ui/label";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { ONLINE_PAYMENTS_ENABLED } from "@shared/online-payments";
+import { centsToMoney, payStateChip, type PayStaffView } from "@shared/payment-status";
+import { fetchStaffPayView, staffPayBlock } from "@/components/payments/staff-payment";
 
 interface PaymentLinkButtonProps {
   type: "quote" | "invoice";
@@ -39,9 +41,11 @@ export function PaymentLinkButton({
   const { toast } = useToast();
   const [isLoading, setIsLoading] = useState(false);
   const [showDialog, setShowDialog] = useState(false);
+  // The "payment link" is the GHQ page for this invoice or quote. That page
+  // decides what can be paid (once), so it is safe to send more than once;
+  // a processor link is never handed out.
   const [paymentLink, setPaymentLink] = useState<string | null>(null);
-  const [depositPercentage, setDepositPercentage] = useState(50);
-  const [depositAmount, setDepositAmount] = useState(0);
+  const [view, setView] = useState<PayStaffView | null>(null);
   const [copied, setCopied] = useState(false);
   const [isSendingText, setIsSendingText] = useState(false);
 
@@ -66,27 +70,29 @@ export function PaymentLinkButton({
   const handleGenerateLink = async () => {
     setIsLoading(true);
     try {
-      const endpoint = isQuote
-        ? `/api/stripe/quote/${id}/payment-link`
-        : `/api/stripe/invoice/${id}/payment-link`;
-
-      const res = await apiRequest("POST", endpoint, {});
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Failed to generate payment link");
+      const next = await fetchStaffPayView(isQuote ? "quote" : "invoice", id);
+      // Paid, bank transfer clearing, being confirmed, or not payable online:
+      // say so and hand out nothing.
+      const block = staffPayBlock(next.status);
+      if (block) {
+        toast({ title: block.title, description: block.description });
+        return;
       }
-
-      const data = await res.json();
-      setPaymentLink(data.paymentLinkUrl);
-      setDepositAmount(data.depositAmount || data.amountDue || 0);
-      if (data.depositPercentage) {
-        setDepositPercentage(data.depositPercentage);
+      if (!next.payPageUrl) {
+        toast({
+          title: "No page to send yet",
+          description: isQuote ? "Save the quote first, then try again." : "Send or finalize the invoice first, then try again.",
+          variant: "destructive",
+        });
+        return;
       }
+      setView(next);
+      setPaymentLink(next.payPageUrl);
       setShowDialog(true);
     } catch (error: any) {
       toast({
         title: "Error",
-        description: error.message || "Failed to generate payment link",
+        description: error.message || "Couldn't load the payment page",
         variant: "destructive",
       });
     } finally {
@@ -158,21 +164,38 @@ export function PaymentLinkButton({
         ) : (
           <CreditCard className="h-4 w-4 mr-2" />
         )}
-        {isQuote ? "Payment Link" : "Payment Link"}
+        Payment Link
       </Button>
 
       <Dialog open={showDialog} onOpenChange={setShowDialog}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Payment Link Generated</DialogTitle>
+            <DialogTitle>Customer payment page</DialogTitle>
             <DialogDescription>
               {isQuote
-                ? `${depositPercentage}% deposit payment link ($${depositAmount.toFixed(2)})`
-                : `Full payment link ($${depositAmount.toFixed(2)})`}
+                ? "The customer signs and pays the deposit on this page."
+                : "The customer pays this invoice on this page."}{" "}
+              It can only be paid once, so it is safe to send again.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-4">
+            {view && (
+              <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm" data-testid="payment-link-amounts">
+                {view.status.options.map((o) => (
+                  <div key={o.method} className="flex justify-between gap-3">
+                    <span className="text-slate-600">
+                      {o.method === "ach" ? "Bank transfer" : "Card"}
+                      {o.surchargeCents > 0 ? ` (includes ${centsToMoney(o.surchargeCents)} fee)` : o.method === "ach" ? " (no fee)" : ""}
+                    </span>
+                    <span className="font-medium tabular-nums text-slate-900">{centsToMoney(o.amountCents)}</span>
+                  </div>
+                ))}
+                {payStateChip(view.status)?.label === "Checkout open" && (
+                  <p className="mt-2 text-xs text-sky-700">The customer already has a checkout open and has not paid yet.</p>
+                )}
+              </div>
+            )}
             <div className="space-y-2">
               <Label>Payment Link</Label>
               <div className="flex gap-2">

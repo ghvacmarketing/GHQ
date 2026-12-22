@@ -26,14 +26,50 @@ async function knownPaymentLinkIds(): Promise<Set<string>> {
 }
 
 /**
- * While online payments are switched off, make the links customers already
- * hold useless: deactivate every still-active payment link this app issued
- * and expire any checkout session a customer has open on one of them.
+ * Retire every reusable Payment Link this app ever issued. Runs on every boot,
+ * whether online payments are on or off: since the double-payment fix GHQ
+ * only hands out single-use checkouts (server/payments/core.ts), so an active
+ * Payment Link of ours is always a leftover that could be paid again.
  *
  * Only touches links created by this app (tagged metadata or an ID stored on
- * one of our records) — anything else on the Stripe account is left alone.
- * Idempotent: it only ever lists ACTIVE links / OPEN sessions, so re-running
- * is a no-op once everything is shut.
+ * one of our records). Anything else on the Stripe account is left alone.
+ * Returns the IDs of every link of ours it saw, for the session sweep below.
+ */
+export async function retireLegacyPaymentLinks(): Promise<Set<string>> {
+  const ours = new Set<string>();
+  if (!process.env.STRIPE_KEY) return ours;
+  try {
+    const stripe = await getUncachableStripeClient();
+    const known = await knownPaymentLinkIds();
+    known.forEach((id) => ours.add(id));
+
+    let deactivated = 0;
+    let failures = 0;
+    for await (const link of stripe.paymentLinks.list({ active: true, limit: 100 })) {
+      const isOurs = APP_LINK_TYPES.has(link.metadata?.type || "") || known.has(link.id);
+      if (!isOurs) continue;
+      ours.add(link.id);
+      try {
+        await stripe.paymentLinks.update(link.id, { active: false });
+        deactivated++;
+      } catch (err: any) {
+        failures++;
+        console.error(`[StripeKillSwitch] Failed to deactivate payment link ${link.id}:`, err?.message || err);
+      }
+    }
+    if (deactivated > 0 || failures > 0) {
+      console.log(`[StripeKillSwitch] Retired ${deactivated} old reusable payment link(s) (${failures} failed)`);
+    }
+  } catch (err: any) {
+    console.error("[StripeKillSwitch] Payment link sweep failed:", err?.message || err);
+  }
+  return ours;
+}
+
+/**
+ * While online payments are switched off, also expire any checkout a customer
+ * still has open. The payment reconciler then marks those attempts expired.
+ * Idempotent: it only ever lists OPEN sessions.
  */
 export async function shutOffOutstandingStripePayments(): Promise<void> {
   if (ONLINE_PAYMENTS_ENABLED) return;
@@ -44,23 +80,7 @@ export async function shutOffOutstandingStripePayments(): Promise<void> {
 
   try {
     const stripe = await getUncachableStripeClient();
-    const known = await knownPaymentLinkIds();
-    const ours = new Set<string>(known);
-
-    let deactivated = 0;
-    let linkFailures = 0;
-    for await (const link of stripe.paymentLinks.list({ active: true, limit: 100 })) {
-      const isOurs = APP_LINK_TYPES.has(link.metadata?.type || "") || known.has(link.id);
-      if (!isOurs) continue;
-      ours.add(link.id);
-      try {
-        await stripe.paymentLinks.update(link.id, { active: false });
-        deactivated++;
-      } catch (err: any) {
-        linkFailures++;
-        console.error(`[StripeKillSwitch] Failed to deactivate payment link ${link.id}:`, err?.message || err);
-      }
-    }
+    const ours = await retireLegacyPaymentLinks();
 
     let expired = 0;
     let sessionFailures = 0;
@@ -79,19 +99,22 @@ export async function shutOffOutstandingStripePayments(): Promise<void> {
     }
 
     console.log(
-      `[StripeKillSwitch] Online payments are OFF - deactivated ${deactivated} payment link(s)` +
-        ` (${linkFailures} failed), expired ${expired} open checkout session(s) (${sessionFailures} failed)`,
+      `[StripeKillSwitch] Online payments are OFF - expired ${expired} open checkout session(s) (${sessionFailures} failed)`,
     );
   } catch (err: any) {
     console.error("[StripeKillSwitch] Sweep failed:", err?.message || err);
   }
 }
 
-/** Run the sweep at boot, then twice more to catch links the outgoing server
- *  instance issued during the zero-downtime deploy handover. */
+/** Boot sweep. Old reusable links are retired either way; while payments are
+ *  off, open checkouts are expired too, then twice more to catch anything the
+ *  outgoing server instance issued during the zero-downtime deploy handover. */
 export function startStripeKillSwitch(): void {
-  if (ONLINE_PAYMENTS_ENABLED) return;
-  console.log("[StripeKillSwitch] Online payments are OFF - payment link creation is blocked");
+  if (ONLINE_PAYMENTS_ENABLED) {
+    void retireLegacyPaymentLinks();
+    return;
+  }
+  console.log("[StripeKillSwitch] Online payments are OFF - no checkout can be started");
   void shutOffOutstandingStripePayments();
   for (const delayMs of [3 * 60_000, 10 * 60_000]) {
     setTimeout(() => void shutOffOutstandingStripePayments(), delayMs).unref();
