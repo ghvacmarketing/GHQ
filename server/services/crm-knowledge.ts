@@ -7,7 +7,17 @@
  *  missing here means Gibbs will deny it exists.
  */
 
-import { ONLINE_PAYMENTS_ENABLED, OFFICE_PHONE } from "@shared/online-payments";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_ACH_ENABLED, OFFICE_PHONE } from "@shared/online-payments";
+
+// Staged go-live: cards are on, online bank transfer (ACH) is not yet.
+const ONLINE_CARDS_ONLY_NOTICE = ONLINE_PAYMENTS_ENABLED && !ONLINE_ACH_ENABLED
+  ? `
+## CURRENT STATUS: ONLINE PAYMENTS ARE CARD ONLY (overrides every bank-transfer description below)
+- Online card payments through Stripe are ON (3% card convenience fee applies).
+- Online bank transfer (ACH) is temporarily NOT offered. Every online pay screen (invoice pay page, Customer Portal, quote deposits, e-sign deposits, Field app) offers the card option only.
+- A customer who wants to avoid the card fee can pay by check or cash, or call ${OFFICE_PHONE}. Do NOT tell anyone to pay by bank transfer online while this notice is here, and do not guess when it will return.
+`
+  : "";
 
 // Injected at the top of the KB only while the kill switch in
 // shared/online-payments.ts is off — disappears by itself on re-enable.
@@ -25,7 +35,7 @@ const ONLINE_PAYMENTS_OFF_NOTICE = ONLINE_PAYMENTS_ENABLED
 
 export const CRM_FUNCTIONALITY_KNOWLEDGE = `
 # GHVAC CRM System - Complete Feature Guide
-${ONLINE_PAYMENTS_OFF_NOTICE}
+${ONLINE_PAYMENTS_OFF_NOTICE}${ONLINE_CARDS_ONLY_NOTICE}
 ## INVOICES
 
 ### Invoice Types

@@ -15,12 +15,14 @@
 // deploy. Old reusable payment links stay dead for good: since the
 // double-payment fix GHQ only hands out single-use checkouts (see
 // server/payments/core.ts), and the boot sweep retires any old link it finds.
-const ONLINE_PAYMENTS_SWITCH = false;
+//
+// 2026-12-23: turned ON for cards only (staged go-live, owner's go-ahead).
+const ONLINE_PAYMENTS_SWITCH = true;
 
 // Bank transfers (ACH) have their own switch so go-live can be staged:
 // cards first, bank transfers once a few card payments have gone through.
 // Only read while the main switch is on.
-const ONLINE_ACH_SWITCH = true;
+const ONLINE_ACH_SWITCH = false;
 
 /** Local test sandbox ONLY (npm run dev:local with PAYMENTS_SANDBOX=1 and
  *  VITE_PAYMENTS_SANDBOX=1 in .env). It can never turn payments on in

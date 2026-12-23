@@ -935,10 +935,12 @@ export default function PublicQuoteView() {
                         <span className="flex items-center gap-1.5"><CreditCard className="h-3.5 w-3.5" /> Card, Apple Pay &amp; Google Pay ({surchargeLabel("card")})</span>
                         <span className="font-medium">+{formatCurrency(surchargeFor("card", effectiveTotal))}</span>
                       </div>
+                      {achOffered && (
                       <div className="flex justify-between text-slate-600 mt-1">
                         <span className="flex items-center gap-1.5"><Landmark className="h-3.5 w-3.5" /> Bank transfer / ACH ({surchargeLabel("ach")})</span>
                         <span className="font-medium">+{formatCurrency(surchargeFor("ach", effectiveTotal))}</span>
                       </div>
+                      )}
                       <p className="mt-1.5 text-[11px] text-slate-500">Paying online is an optional convenience; a small fee for your chosen method is added at checkout. Prefer no fee? You can pay by check or in person — just contact us.</p>
                     </div>
                   )}

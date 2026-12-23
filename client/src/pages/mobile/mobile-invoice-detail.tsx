@@ -53,7 +53,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
-import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_STAFF_MESSAGE } from "@shared/online-payments";
+import { ONLINE_ACH_ENABLED, ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_OFF_STAFF_MESSAGE } from "@shared/online-payments";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { fetchStaffPayView, isRecordDeclined, recordInvoicePayment, staffPayBlock, staffPayKey, useStaffPayment } from "@/components/payments/staff-payment";
 import { centsToMoney } from "@shared/payment-status";
@@ -1014,7 +1014,7 @@ export default function MobileInvoiceDetail() {
 
                 <p className="text-center text-sm text-slate-600">
                   Have the customer scan this with their phone camera —<br />
-                  they pay by card or bank transfer. It can only be paid once.
+                  {ONLINE_ACH_ENABLED ? "they pay by card or bank transfer" : "they pay by card"}. It can only be paid once.
                 </p>
                 <p className="text-center text-xs text-slate-400" data-testid="payment-sheet-watching">
                   <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
