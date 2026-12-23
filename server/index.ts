@@ -48,7 +48,15 @@ async function initStripe() {
       process.env.PUBLIC_DOMAIN ||
       process.env.REPLIT_DOMAINS?.split(',')[0] ||
       (process.env.NODE_ENV === 'production' ? 'www.ghvac.app' : null);
-    if (publicHost) {
+    if (process.env.STRIPE_WEBHOOK_SECRET) {
+      // Every incoming webhook is checked against STRIPE_WEBHOOK_SECRET (see
+      // getStripeSync), so the endpoint that counts is the one that secret
+      // belongs to, made in the Stripe dashboard. Registering a managed
+      // webhook as well puts a second endpoint on the same address whose
+      // deliveries can never verify: each event arrives twice and one copy
+      // always fails. So don't.
+      console.log('Stripe webhook: verifying with STRIPE_WEBHOOK_SECRET, no managed webhook registered');
+    } else if (publicHost) {
       const webhookUrl = `https://${publicHost}/api/stripe/webhook`;
       try {
         const result = await stripeSync.findOrCreateManagedWebhook(webhookUrl);
