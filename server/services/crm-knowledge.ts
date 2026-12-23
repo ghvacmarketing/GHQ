@@ -257,6 +257,28 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
 - The online flow is sign-then-pay: the customer signs on the quote page
   (name + signature) FIRST, then goes to a secure single-use Stripe
   checkout for the DEPOSIT — never the full total up front.
+- THE CHOICE IS HELD AFTER SIGNING: once the customer signs and clicks
+  through to the deposit checkout, their quote page shows ONLY the option
+  they signed for ("You chose Option B and signed on <date>") with one
+  button to continue to payment. The other options, the signature pad and
+  the name box are gone, on every device and in old tabs, and GHQ refuses a
+  checkout for any other option. So a customer cannot go Back and pick
+  something else, and there is never a second open checkout.
+- ONLY THE OFFICE CAN UNDO THAT (owner, admin, supervisor or sales; not
+  techs): open the quote in the CRM. An amber notice reads "Signed, waiting
+  on the deposit" with who signed and when. Click "Reset customer's
+  selection" and confirm. GHQ closes the open checkout, removes the
+  signature, and the customer can choose and sign again from the same quote
+  link. Nothing is charged or refunded, and the reset is recorded in the
+  quote's activity. It cannot be reset once the deposit is paid or the quote
+  is accepted.
+- The deposit box on the quote page lists the deposit, the online
+  convenience fee on that deposit, and the total due now (for example 50%
+  deposit $1,500.00 + 3% card fee $45.00 = $1,545.00 due now).
+- QUOTE PAGE CONTACT: the bottom of the customer's quote page shows the
+  salesperson to ask: "Questions? Ask <name>: <their email>" plus the office
+  phone. It uses the quote's "Assigned To" person; if nobody is assigned,
+  whoever created the quote; if neither has an email, quotes@ghvac.work.
 - The deposit percentage is a COMPANY SETTING, not a fixed rule: CRM →
   Settings → Payments → "Default Deposit Percentage". 50% is only the
   default when nothing has been saved there. NEVER say "all quotes require
@@ -275,6 +297,13 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
   balance due.
 - An ordinary invoice (anything that is not a progress invoice) always
   collects its full balance due online; it has no stages.
+- CREATING AN INVOICE FROM AN ACCEPTED QUOTE (Custom Install, Custom
+  Service, quick quotes): the invoice must be tied to a work order. "Create
+  Invoice" opens "Link to Work Order": a scrolling list of the customer's
+  work orders, newest first, with a search box (number, title, type, date or
+  status) when there are many. Pick one and click "Create Invoice", or click
+  "Create New Work Order". The buttons always stay in view however many
+  work orders the customer has.
 - A quote accepted verbally or in person takes no deposit through the
   system — deposits belong to the online Stripe flow.
 - E-signature documents are their own thing: each e-sign document can
@@ -286,24 +315,48 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
 - WHEN IT IS CREATED: the moment a Proposal Builder quote is accepted, by
   ANY route (customer signs and pays the deposit online, the office clicks
   Accept, or the customer signs in person), GHQ creates:
-  1. A PROJECT for the job (type Install, status "Equipment ordered"). If
-     the quote already belongs to a project, or an Install Planner block
-     for the quote already has one, that project is reused, never doubled.
+  1. A PROJECT for the job (type Install, status "Equipment ordered"). An
+     existing project is reused, never doubled, when: the quote already
+     belongs to a project; its work order does; an Install Planner block for
+     the quote has one; or the customer has exactly ONE open project with no
+     invoice on it yet (for example a project the office made by hand before
+     the quote was accepted). A project that was still a lead moves to
+     "Equipment ordered". If the customer has two or more open projects GHQ
+     does not guess: it makes a new one.
   2. ONE INVOICE for the full job price, linked to the project and the
      quote. It shows on the project's Invoices tab. The quote page's button
      reads "Open Invoice" instead of "Create Invoice".
+- WRONG PROJECT? On the invoice's Payment schedule card click "Change
+  project", pick another of that customer's projects and click "Move
+  invoice". The invoice, its quote and any Install Planner block move
+  together. Marking the job "Sold" in the Install Planner onto a project
+  moves the invoice there too. An invoice can only go on a project that
+  belongs to the same customer.
+- ON THE PROJECT PAGE: the Overview tab has a "Job billing" card showing
+  Paid, Due now and Still to collect, every stage with its status, and what
+  happens next ("Waiting on the customer: $800.00 is due", or "Next to
+  request: ..."), with an "Open invoice" button. It is read-only; stages are
+  requested and changed on the invoice. The Invoices tab shows a line such
+  as "Paid in stages: 2 of 4 paid. $800.00 due now", and clicking the row
+  opens the invoice.
 - THE PAYMENT SCHEDULE: open the invoice in the CRM; the "Payment schedule"
   card is at the top. It starts with two stages: "Deposit (X%)" (X = the
   company deposit setting, due right away) and "Remaining balance" (not
   due). There is no built-in schedule beyond that; the office plans the
   rest per job.
+  The top of the card shows three figures: Paid, Due now, Still to collect.
   - "Add stage": name it and enter EITHER a dollar amount OR a percent of
     the job price (typing one fills in the other). The new stage comes out
     of the last stage, so the stages always add up to the job price.
-  - The pencil renames a stage or changes its amount; the trash removes it
-    (its amount goes back to the last stage). The LAST stage is always
-    "whatever is left": it can be renamed but its amount cannot be typed.
-    A PAID stage cannot be changed or removed.
+  - Each stage row has one main button ("Request payment", or "Send to
+    customer" once it is due) and a "..." menu with Edit stage, Undo request
+    and Remove stage (a removed stage's amount goes back to the last stage).
+    The LAST stage is always "whatever is left": it can be renamed but its
+    amount cannot be typed. A PAID stage cannot be changed or removed.
+  - THE REQUIRED DEPOSIT IS FIXED (it has a lock icon and no "..." menu): it
+    cannot be renamed, changed, removed or un-requested, whether or not it
+    has been paid. It is what the customer agreed to when they signed. To
+    change it the quote itself has to change.
 - REQUESTING A STAGE (done by hand, by the office): click "Request
   payment" on the stage and confirm. That makes it "Due now" on the
   customer's invoice page, then the Send Invoice window opens so the
@@ -311,10 +364,15 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
   do NOT become due on their own when the project moves. "Undo request"
   takes it back. Stages are collected in order: requesting a later stage
   also makes every earlier unpaid stage due.
-- WHAT THE CUSTOMER SEES AND PAYS: the invoice page (/i/...) shows a
-  progress bar ("$X paid of the $Y job price") and every stage marked
-  Paid, Due now, or Not due yet. The Pay button charges ONLY what is due
-  now, never the whole balance. If nothing has been requested the page
+- WHAT THE CUSTOMER SEES AND PAYS: the invoice page (/i/...) looks like the
+  quote page (same squared maroon style). The payment box is at the top: it
+  lists what is due now, the card convenience fee and the total by card
+  (for example "Startup and walkthrough $800.00, Card convenience fee (3%)
+  +$24.00, Total by card $824.00"), then the Pay button, then the payment
+  schedule: a progress bar ("$X paid of the $Y job price") and every stage
+  marked Paid, Due now, or Not due yet. The invoice itself is below. The
+  Pay button charges ONLY what is due now, never the whole balance. If
+  nothing has been requested the page
   says "Nothing is due right now" and has no Pay button. After a stage is
   paid it says "Payment received. Thank you!" with the receipt. On the
   QUOTE page, before signing, the customer sees only the required deposit,
@@ -323,12 +381,20 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
   AMOUNT RECEIVED (it pre-fills what is due now). Money fills the stages
   in order whatever way it was paid, so a deposit check marks the deposit
   stage paid. An amount larger than what the job still owes is refused.
-- CARD FEE: the 3% card fee is charged on the stage being paid and added
-  to the invoice as its own line. The schedule and the "% paid" are based
-  on the job price only, never the fee.
-- EMAILS AND TEXTS: Send Invoice on a progress invoice shows "Due now"
-  (the requested amount) and "Remaining on this job", not the whole
-  balance as due.
+- CARD FEE: the 3% card fee is added ON TOP of EVERY stage paid by card
+  (the deposit, every middle stage and the final one) and goes on the
+  invoice as its own line each time. GHQ never absorbs it and it never
+  comes out of the job price: a $2,000 stage paid by card is a $2,060
+  charge, and the job still gets its full $2,000. The schedule and the
+  "% paid" are based on the job price only. The customer sees the fee
+  before paying (invoice page and invoice email), and the office sees it
+  in the "Request payment" confirmation. Cash and checks have no fee.
+- EMAILS AND TEXTS: the invoice email has the same look as the quote email.
+  On a progress invoice it shows "Due now" (the requested amount) and
+  "Remaining on this job", not the whole balance as due. Its button reads
+  "Pay now" with the amount, with a line saying what a card will be charged
+  including the 3% fee. When nothing is due the button reads "View your
+  invoice".
 - ALL the double-payment safeguards below apply to every stage: one open
   checkout per invoice, single-use checkouts, and automatic refund of a
   payment that turns out not to be owed.
@@ -1038,6 +1104,8 @@ One-time INSTALLATION PROTECTION BUNDLES (fixed-price add-ons sold with installs
 - ❌ No automatic stage billing: stages on a progress invoice become due only when the office clicks "Request payment"; nothing is requested or sent on a schedule or when a project changes status
 - ❌ No default payment schedule template per job type (every progress invoice starts as Deposit + Remaining balance and the office adds stages by hand)
 - ❌ No payment schedule on Custom Install / Custom Service / quick quotes or on ordinary invoices (progress invoices are for Proposal Builder quotes only)
+- ❌ A customer cannot change their option after signing and going to the deposit checkout; only the office can reset it ("Reset customer's selection" on the quote)
+- ❌ The required deposit stage on a progress invoice cannot be edited, removed or un-requested by anyone
 - ❌ No "Public booking URL" field or "booking link" field anywhere in Settings
 - ❌ The booking link requires no configuration — it is always {domain}/book
 

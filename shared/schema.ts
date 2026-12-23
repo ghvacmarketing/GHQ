@@ -1602,6 +1602,9 @@ export const crmQuotes = pgTable("crm_quotes", {
   signerName: text("signer_name"),
   signerIp: text("signer_ip"),
   signedAt: timestamp("signed_at"),
+  // Set when the customer signs and goes to the deposit checkout: from then
+  // on their choice is fixed until the office resets it (server/payments/quote-lock.ts).
+  selectionLockedAt: timestamp("selection_locked_at"),
   // Email routing fields
   quoteCategory: text("quote_category").$type<QuoteCategory>(),
   // Deposit payment tracking
@@ -2450,6 +2453,9 @@ export const crmInvoiceStages = pgTable("crm_invoice_stages", {
   // Set when the office asks the customer for this stage ("due now").
   requestedAt: timestamp("requested_at"),
   requestedById: varchar("requested_by_id"),
+  // The required deposit the customer agreed to on the quote. It is fixed:
+  // it can't be renamed, re-amounted, removed or un-requested.
+  isDeposit: boolean("is_deposit"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 }, (table) => ({

@@ -311,6 +311,10 @@ export function usePayment(endpoints: PayEndpoints | null, options: UsePaymentOp
           case "cannot_confirm":
             toast({ title: "One moment", description: reply.error || "We're checking on an earlier checkout. Please try again in a minute." });
             break;
+          case "selection_locked":
+            // Signed for one option already (another tab, or an old copy of the page).
+            toast({ title: "Your choice is already signed", description: reply.error || "To change your choice, please call us.", duration: 12000 });
+            break;
           case "signature_required":
           case "off":
           case "unavailable":

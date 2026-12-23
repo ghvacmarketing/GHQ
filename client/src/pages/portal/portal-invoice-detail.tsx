@@ -289,7 +289,8 @@ export default function PortalInvoiceDetail() {
               )}
               {parseFloat(invoice.balanceDue || "0") > 0 && (
                 <div className="flex justify-between font-semibold text-lg mt-2 pt-2 border-t">
-                  <span className="text-slate-900">Balance Due</span>
+                  {/* A job paid in stages: this is what is left of the job, not what is due today. */}
+                  <span className="text-slate-900">{pay.status?.progress ? "Remaining on this job" : "Balance Due"}</span>
                   <span style={{ color: BRAND_COLOR }} data-testid="text-balance-due">
                     {formatCurrency(invoice.balanceDue)}
                   </span>

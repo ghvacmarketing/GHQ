@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { StatusDot } from "@/components/ui/status-dot";
+import { JobBilling, JobBillingLine } from "@/components/payments/invoice-stages";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
@@ -1565,6 +1566,13 @@ export default function CrmProjectDetail() {
               </Card>
             </div>
 
+            {/* The job's one invoice, paid in stages: where it stands */}
+            {(invoices || [])
+              .filter((inv) => inv.progressBilling && inv.status !== "void")
+              .map((inv) => (
+                <JobBilling key={inv.id} invoiceId={inv.id} invoiceNumber={inv.invoiceNumber} />
+              ))}
+
             {/* Admin Tasks Section */}
             <Card data-testid="card-admin-tasks">
               <CardHeader>
@@ -2572,20 +2580,29 @@ export default function CrmProjectDetail() {
                         return (
                           <div
                             key={invoice.id}
-                            className="flex items-center justify-between p-4 border rounded-lg"
+                            className="flex cursor-pointer items-center justify-between gap-3 p-4 border rounded-lg hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                            role="link"
+                            tabIndex={0}
+                            aria-label={`Open invoice ${invoice.invoiceNumber || ""}`}
+                            onClick={() => navigate(`/crm/invoices/${invoice.id}`)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") navigate(`/crm/invoices/${invoice.id}`);
+                            }}
                             data-testid={`card-invoice-${invoice.id}`}
                           >
-                            <div className="flex items-center gap-4">
+                            <div className="flex min-w-0 items-center gap-4">
                               <div className="p-2 bg-blue-100 rounded-lg">
                                 <Receipt className="w-5 h-5 text-blue-600" />
                               </div>
-                              <div>
+                              <div className="min-w-0">
                                 <p className="font-medium">
                                   Invoice #{invoice.invoiceNumber || invoice.id.slice(0, 8)}
                                 </p>
                                 <p className="text-sm text-muted-foreground">
                                   {formatDate(invoice.createdAt)}
                                 </p>
+                                {/* A job paid in stages: say where it stands right in the list */}
+                                {invoice.progressBilling && invoice.status !== "void" && <JobBillingLine invoiceId={invoice.id} />}
                               </div>
                             </div>
                             <div className="flex items-center gap-4">

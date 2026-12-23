@@ -77,6 +77,8 @@ import {
   Tag,
   Star,
   CornerDownRight,
+  Lock,
+  Undo2,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -179,6 +181,13 @@ const statusColors: Record<string, string> = {
   expired: "bg-orange-100 text-orange-700 border-orange-200",
 };
 
+/** "en_route" -> "En route", for the work-order picker. */
+function workOrderStatusLabel(status?: string | null): string {
+  if (!status) return "";
+  const words = status.replace(/_/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 export default function CrmQuoteDetail() {
   usePageTitle("Quote Detail");
   const [, navigate] = useLocation();
@@ -204,8 +213,12 @@ export default function CrmQuoteDetail() {
   const [availableOptions, setAvailableOptions] = useState<string[]>([]);
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [showWorkOrderSelection, setShowWorkOrderSelection] = useState(false);
-  const [availableWorkOrders, setAvailableWorkOrders] = useState<Array<{ id: string; title: string | null; workOrderNumber: number | null; visitType: string | null; scheduledStart: string | null }>>([]);
+  const [availableWorkOrders, setAvailableWorkOrders] = useState<Array<{ id: string; title: string | null; workOrderNumber: number | null; visitType: string | null; scheduledStart: string | null; status?: string | null }>>([]);
   const [selectedWorkOrderId, setSelectedWorkOrderId] = useState<string>("");
+  // The picker's search box: some customers have dozens of work orders.
+  const [workOrderSearch, setWorkOrderSearch] = useState("");
+  const [resetSelectionOpen, setResetSelectionOpen] = useState(false);
+  const [resettingSelection, setResettingSelection] = useState(false);
   const [quoteContext, setQuoteContext] = useState<{ customerId?: string; propertyId?: string; projectId?: string }>({});
   const [showCreateWorkOrder, setShowCreateWorkOrder] = useState(false);
   const [newWorkOrderTitle, setNewWorkOrderTitle] = useState("");
@@ -1898,7 +1911,7 @@ export default function CrmQuoteDetail() {
       requiresOptionSelection?: boolean; 
       availableOptions?: string[];
       requiresWorkOrder?: boolean;
-      availableWorkOrders?: Array<{ id: string; title: string | null; workOrderNumber: number | null; visitType: string | null; scheduledStart: string | null }>;
+      availableWorkOrders?: Array<{ id: string; title: string | null; workOrderNumber: number | null; visitType: string | null; scheduledStart: string | null; status?: string | null }>;
       quoteCustomerId?: string;
       quotePropertyId?: string;
       quoteProjectId?: string;
@@ -1910,6 +1923,7 @@ export default function CrmQuoteDetail() {
       }
       if ('requiresWorkOrder' in error && error.requiresWorkOrder) {
         setAvailableWorkOrders(error.availableWorkOrders || []);
+        setWorkOrderSearch("");
         setQuoteContext({
           customerId: error.quoteCustomerId,
           propertyId: error.quotePropertyId,
@@ -2044,6 +2058,63 @@ export default function CrmQuoteDetail() {
       setIsVerifyingDeposit(false);
     }
   };
+
+  // The customer signed for one option and went to the deposit checkout, so
+  // their page only offers that option. Only the office can let them choose
+  // again; any open checkout is closed first, so two can never be open.
+  const selectionLocked =
+    !!quote?.selectionLockedAt && !quote?.depositPaidAt && !["accepted", "converted"].includes(quote?.status || "");
+  const canResetSelection = !!currentUser && currentUser.role !== "tech";
+
+  const handleResetSelection = async () => {
+    if (!quote) return;
+    setResettingSelection(true);
+    try {
+      const res = await apiRequest("POST", `/api/crm/quotes/${quote.id}/reset-selection`);
+      const reply = (await res.json().catch(() => ({}))) as { reset?: boolean; closedCheckout?: boolean };
+      await queryClient.invalidateQueries({ queryKey: ["/api/crm/quotes", quoteId] });
+      queryClient.invalidateQueries({ queryKey: staffPayKey("quote", quote.id) as unknown as unknown[] });
+      queryClient.invalidateQueries({ queryKey: ["/api/crm/quotes", quoteId, "email-logs"] });
+      setResetSelectionOpen(false);
+      toast(
+        reply.reset
+          ? {
+              title: "Selection reset",
+              description: reply.closedCheckout
+                ? "Their open checkout was closed. The customer can choose and sign again from the same quote link."
+                : "The customer can choose and sign again from the same quote link.",
+            }
+          : { title: "Nothing to reset", description: "This quote has no signed selection on hold." },
+      );
+    } catch (err: any) {
+      toast({
+        variant: "destructive",
+        title: "Selection not reset",
+        description: err?.error || err?.message || "Nothing was changed. Please try again.",
+      });
+    } finally {
+      setResettingSelection(false);
+    }
+  };
+
+  // Work-order picker: what the search box matches (number, title, type, date).
+  const filteredWorkOrders = useMemo(() => {
+    const words = workOrderSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return availableWorkOrders;
+    return availableWorkOrders.filter((wo) => {
+      const text = [
+        wo.workOrderNumber != null ? `#${wo.workOrderNumber}` : "",
+        wo.title,
+        wo.visitType,
+        wo.status ? wo.status.replace(/_/g, " ") : "",
+        wo.scheduledStart ? format(new Date(wo.scheduledStart), "MMM d, yyyy MMMM") : "not scheduled",
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return words.every((w) => text.includes(w));
+    });
+  }, [availableWorkOrders, workOrderSearch]);
 
   const handleDownloadPDF = async () => {
     if (!quote) return;
@@ -3135,6 +3206,44 @@ export default function CrmQuoteDetail() {
             </div>
           </div>
         </div>
+
+        {/* Signed and sent to the deposit checkout, but not paid yet: the
+            customer's page now only offers the option they signed for. */}
+        {selectionLocked && (
+          <div
+            className="flex flex-col gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+            role="status"
+            data-testid="notice-selection-locked"
+          >
+            <div className="flex min-w-0 items-start gap-3">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden />
+              <div className="min-w-0 text-sm">
+                <p className="font-semibold text-amber-950">
+                  Signed, waiting on the deposit
+                  {quote.selectedOption ? `: ${quote.selectedOption}` : ""}
+                </p>
+                <p className="text-amber-900">
+                  {quote.signerName ? `Signed by ${quote.signerName}` : "Signed"}
+                  {quote.selectionLockedAt ? ` on ${formatDate(quote.selectionLockedAt)}` : ""}. Their quote page only offers
+                  {quote.selectedOption ? " that option" : " the deposit"} now, so they can't pick something else or open a second checkout.
+                </p>
+              </div>
+            </div>
+            {canResetSelection && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0 border-amber-300 bg-white text-amber-950 hover:bg-amber-100"
+                onClick={() => setResetSelectionOpen(true)}
+                disabled={resettingSelection}
+                data-testid="button-reset-selection"
+              >
+                <Undo2 className="mr-2 h-4 w-4" />
+                Reset customer's selection
+              </Button>
+            )}
+          </div>
+        )}
 
         <div className="grid md:grid-cols-2 gap-6">
           <Card>
@@ -5538,90 +5647,185 @@ export default function CrmQuoteDetail() {
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={showWorkOrderSelection} onOpenChange={setShowWorkOrderSelection}>
-        <AlertDialogContent className="max-w-lg">
+      {/* Office only: let the customer choose and sign again */}
+      <AlertDialog open={resetSelectionOpen} onOpenChange={(open) => !resettingSelection && setResetSelectionOpen(open)}>
+        <AlertDialogContent data-testid="dialog-reset-selection">
           <AlertDialogHeader>
+            <AlertDialogTitle>Reset the customer's selection?</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-sm text-muted-foreground">
+                <p>
+                  {quote?.signerName ? `${quote.signerName} signed` : "The customer signed"}
+                  {quote?.selectedOption ? ` for ${quote.selectedOption}` : ""} and went to the deposit checkout, but has not paid.
+                </p>
+                <p>
+                  Resetting closes that checkout, removes their signature and lets them choose and sign again from the same quote
+                  link. Nothing is charged or refunded. This is recorded in the quote's activity.
+                </p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={resettingSelection} data-testid="button-cancel-reset-selection">
+              Keep it
+            </AlertDialogCancel>
+            <Button
+              onClick={() => void handleResetSelection()}
+              disabled={resettingSelection}
+              className="bg-[#711419] hover:bg-[#711419]/90"
+              data-testid="button-confirm-reset-selection"
+            >
+              {resettingSelection && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Reset selection
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* The dialog never grows past the screen: the header and the buttons
+          stay put and only the list (or the form) scrolls, however many work
+          orders the customer has. */}
+      <AlertDialog open={showWorkOrderSelection} onOpenChange={setShowWorkOrderSelection}>
+        <AlertDialogContent
+          className="flex max-h-[min(42rem,calc(100dvh-2rem))] max-w-lg flex-col gap-0 overflow-hidden p-0"
+          data-testid="dialog-work-order-picker"
+        >
+          <AlertDialogHeader className="shrink-0 border-b border-slate-200 px-6 pb-4 pt-6">
             <AlertDialogTitle className="flex items-center gap-2">
               <ClipboardList className="h-5 w-5" />
               Link to Work Order
             </AlertDialogTitle>
             <AlertDialogDescription>
-              Invoices must be tied to a work order for scheduling and tracking. 
-              {availableWorkOrders.length > 0 
+              Invoices must be tied to a work order for scheduling and tracking.
+              {availableWorkOrders.length > 0
                 ? " Select an existing work order or create a new one."
                 : " Create a work order to proceed."}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          
+
           {!showCreateWorkOrder ? (
             <>
-              {availableWorkOrders.length > 0 && (
-                <div className="py-4 space-y-2">
-                  <Label className="text-sm font-medium">Select Work Order</Label>
-                  {availableWorkOrders.map((wo) => (
-                    <button
-                      key={wo.id}
-                      onClick={() => setSelectedWorkOrderId(wo.id)}
-                      className={`w-full p-3 text-left rounded-lg border-2 transition-colors ${
-                        selectedWorkOrderId === wo.id
-                          ? "border-[#711419] bg-[#711419]/5"
-                          : "border-slate-200 hover:border-slate-300"
-                      }`}
-                      data-testid={`work-order-${wo.workOrderNumber}`}
-                    >
-                      <div className={`font-medium ${selectedWorkOrderId === wo.id ? "text-[#711419]" : ""}`}>
-                        WO #{wo.workOrderNumber} - {wo.title || wo.visitType || "Work Order"}
+              {availableWorkOrders.length > 0 ? (
+                <div className="flex min-h-0 flex-1 flex-col gap-3 px-6 py-4">
+                  <div className="shrink-0 space-y-2">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <Label htmlFor="wo-search" className="text-sm font-medium">Select Work Order</Label>
+                      <span className="text-xs text-slate-500" data-testid="work-order-count">
+                        {workOrderSearch.trim()
+                          ? `${filteredWorkOrders.length} of ${availableWorkOrders.length}`
+                          : `${availableWorkOrders.length} for this customer, newest first`}
+                      </span>
+                    </div>
+                    {availableWorkOrders.length > 6 && (
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
+                        <Input
+                          id="wo-search"
+                          value={workOrderSearch}
+                          onChange={(e) => setWorkOrderSearch(e.target.value)}
+                          placeholder="Search by number, title, type or date"
+                          className="pl-9"
+                          data-testid="input-work-order-search"
+                        />
                       </div>
-                      {wo.scheduledStart && (
-                        <div className="text-sm text-slate-500 mt-1">
-                          Scheduled: {format(new Date(wo.scheduledStart), "MMM d, yyyy")}
-                        </div>
-                      )}
-                    </button>
-                  ))}
+                    )}
+                  </div>
+                  <div
+                    className="min-h-[7rem] flex-1 overflow-y-auto overscroll-contain rounded-md border border-slate-200"
+                    role="radiogroup"
+                    aria-label="Work orders"
+                    data-testid="work-order-list"
+                  >
+                    {filteredWorkOrders.length === 0 ? (
+                      <p className="px-4 py-8 text-center text-sm text-slate-500" data-testid="work-order-no-match">
+                        No work orders match "{workOrderSearch.trim()}". Clear the search, or create a new work order below.
+                      </p>
+                    ) : (
+                      filteredWorkOrders.map((wo) => {
+                        const picked = selectedWorkOrderId === wo.id;
+                        const details = [
+                          wo.scheduledStart ? format(new Date(wo.scheduledStart), "MMM d, yyyy") : "Not scheduled",
+                          workOrderStatusLabel(wo.status),
+                        ].filter(Boolean).join(" · ");
+                        return (
+                          <button
+                            key={wo.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={picked}
+                            onClick={() => setSelectedWorkOrderId(wo.id)}
+                            className={`flex w-full items-start gap-3 border-b border-slate-100 px-3 py-2.5 text-left transition-colors last:border-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#711419]/40 ${
+                              picked ? "bg-[#711419]/5" : "hover:bg-slate-50"
+                            }`}
+                            data-testid={`work-order-${wo.workOrderNumber}`}
+                          >
+                            <span
+                              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 ${
+                                picked ? "border-[#711419] bg-[#711419]" : "border-slate-300"
+                              }`}
+                              aria-hidden
+                            >
+                              {picked && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className={`block text-sm font-medium [overflow-wrap:anywhere] ${picked ? "text-[#711419]" : "text-slate-900"}`}>
+                                WO #{wo.workOrderNumber} · {wo.title || wo.visitType || "Work Order"}
+                              </span>
+                              <span className="block text-xs text-slate-500">{details}</span>
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="px-6 py-6 text-sm text-slate-600">
+                  This customer has no work orders yet.
                 </div>
               )}
-              
-              <div className="border-t pt-4">
-                <Button
-                  variant="outline"
-                  onClick={() => setShowCreateWorkOrder(true)}
-                  className="w-full"
-                  data-testid="button-create-work-order"
-                >
-                  <Plus className="h-4 w-4 mr-2" />
-                  Create New Work Order
-                </Button>
-              </div>
-              
-              <AlertDialogFooter>
-                <AlertDialogCancel 
-                  onClick={() => {
-                    setSelectedWorkOrderId("");
-                    setShowWorkOrderSelection(false);
-                  }}
-                  data-testid="button-cancel-work-order"
-                >
-                  Cancel
-                </AlertDialogCancel>
-                {availableWorkOrders.length > 0 && (
-                  <AlertDialogAction
-                    onClick={handleSelectWorkOrder}
-                    disabled={!selectedWorkOrderId || createInvoiceMutation.isPending}
-                    className="bg-[#711419] hover:bg-[#711419]/90"
-                    data-testid="button-select-work-order"
+
+              <div className="shrink-0 border-t border-slate-200 bg-white px-6 py-4">
+                <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <Button
+                    variant="outline"
+                    onClick={() => setShowCreateWorkOrder(true)}
+                    data-testid="button-create-work-order"
                   >
-                    {createInvoiceMutation.isPending ? (
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                    ) : null}
-                    Create Invoice
-                  </AlertDialogAction>
-                )}
-              </AlertDialogFooter>
+                    <Plus className="h-4 w-4 mr-2" />
+                    Create New Work Order
+                  </Button>
+                  <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                    <AlertDialogCancel
+                      className="mt-0"
+                      onClick={() => {
+                        setSelectedWorkOrderId("");
+                        setShowWorkOrderSelection(false);
+                      }}
+                      data-testid="button-cancel-work-order"
+                    >
+                      Cancel
+                    </AlertDialogCancel>
+                    {availableWorkOrders.length > 0 && (
+                      <AlertDialogAction
+                        onClick={handleSelectWorkOrder}
+                        disabled={!selectedWorkOrderId || createInvoiceMutation.isPending}
+                        className="bg-[#711419] hover:bg-[#711419]/90"
+                        data-testid="button-select-work-order"
+                      >
+                        {createInvoiceMutation.isPending ? (
+                          <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                        ) : null}
+                        Create Invoice
+                      </AlertDialogAction>
+                    )}
+                  </div>
+                </div>
+              </div>
             </>
           ) : (
             <>
-              <div className="py-4 space-y-4">
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-6 py-4">
                 <div className="space-y-2">
                   <Label htmlFor="wo-title">Title *</Label>
                   <Input
@@ -5723,7 +5927,7 @@ export default function CrmQuoteDetail() {
                 </div>
               </div>
               
-              <AlertDialogFooter>
+              <AlertDialogFooter className="shrink-0 gap-2 border-t border-slate-200 bg-white px-6 py-4 sm:space-x-0">
                 <Button
                   variant="outline"
                   onClick={() => setShowCreateWorkOrder(false)}

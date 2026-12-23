@@ -3,7 +3,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db } from "./db";
 import { storage } from "./storage";
 import { requireCrmAuth, getCurrentCrmUser } from "./crm-auth";
-import { installPlanBlocks, installCrews, crmProjects, crmCustomers } from "@shared/schema";
+import { installPlanBlocks, installCrews, crmProjects, crmCustomers, crmQuotes } from "@shared/schema";
 
 const CREWS_SETTING_KEY = "install_planner_crews_per_day";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -218,7 +218,15 @@ export function registerInstallPlannerRoutes(app: Express): void {
       const now = new Date();
       const start = new Date(`${block.startDate}T00:00:00`);
       const end = new Date(`${block.endDate}T00:00:00`);
-      const linkProjectId = req.body?.projectId || block.projectId || null;
+      // The block's quote may already be on a project (for an accepted
+      // Proposal Builder quote, the one its invoice is on): use that one
+      // rather than making a second project for the same job.
+      let quoteProjectId: string | null = null;
+      if (block.quoteId) {
+        const [q] = await db.select({ projectId: crmQuotes.projectId }).from(crmQuotes).where(eq(crmQuotes.id, block.quoteId));
+        quoteProjectId = q?.projectId || null;
+      }
+      const linkProjectId = req.body?.projectId || block.projectId || quoteProjectId || null;
 
       let project;
       if (linkProjectId) {
@@ -253,6 +261,17 @@ export function registerInstallPlannerRoutes(app: Express): void {
         .set({ status: "sold", projectId: project.id, soldAt: now, updatedAt: now })
         .where(eq(installPlanBlocks.id, block.id))
         .returning();
+
+      // The job's one invoice (and its quote) follow the project the job was
+      // sold onto, so the invoice is always on the project the office uses.
+      if (block.quoteId) {
+        try {
+          const { syncQuoteToProject } = await import("./payments/progress");
+          await syncQuoteToProject(block.quoteId, project.id, user?.id || null);
+        } catch (e) {
+          console.error("[install-planner] could not move the quote's invoice to the project:", e);
+        }
+      }
 
       res.json({ block: updatedBlock, project });
     } catch (e) {

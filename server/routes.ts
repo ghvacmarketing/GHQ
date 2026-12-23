@@ -20332,7 +20332,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // If no work order is linked, require one for invoice creation
       if (!workOrderIdToUse) {
         // Get available work orders - first try project, then fall back to customer
-        let availableWorkOrders: Array<{ id: string; title: string | null; workOrderNumber: number | null; visitType: string | null; scheduledStart: Date | null }> = [];
+        let availableWorkOrders: Array<{ id: string; title: string | null; workOrderNumber: number | null; visitType: string | null; scheduledStart: Date | null; status: string | null }> = [];
         
         if (quote.projectId) {
           availableWorkOrders = await db.select({
@@ -20341,7 +20341,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
             workOrderNumber: crmWorkOrders.workOrderNumber,
             visitType: crmWorkOrders.visitType,
             scheduledStart: crmWorkOrders.scheduledStart,
-          }).from(crmWorkOrders).where(eq(crmWorkOrders.projectId, quote.projectId));
+            status: crmWorkOrders.status,
+          }).from(crmWorkOrders).where(eq(crmWorkOrders.projectId, quote.projectId))
+            .orderBy(desc(crmWorkOrders.createdAt), desc(crmWorkOrders.workOrderNumber))
+            .limit(200);
         } else if (quote.customerId) {
           // Fall back to customer's work orders if no project
           availableWorkOrders = await db.select({
@@ -20350,10 +20353,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
             workOrderNumber: crmWorkOrders.workOrderNumber,
             visitType: crmWorkOrders.visitType,
             scheduledStart: crmWorkOrders.scheduledStart,
+            status: crmWorkOrders.status,
           }).from(crmWorkOrders)
             .where(eq(crmWorkOrders.customerId, quote.customerId))
-            .orderBy(desc(crmWorkOrders.createdAt))
-            .limit(20);
+            .orderBy(desc(crmWorkOrders.createdAt), desc(crmWorkOrders.workOrderNumber))
+            .limit(200);
         }
         
         return res.status(400).json({ 
@@ -22239,6 +22243,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           ai_generated_quote as "aiGeneratedQuote", quote_mode as "quoteMode",
           quote_type as "quoteType", selected_option as "selectedOption",
           signed_at as "signedAt", signer_name as "signerName",
+          selection_locked_at as "selectionLockedAt",
           deposit_paid_at as "depositPaidAt", deposit_amount as "depositAmount",
           stripe_payment_link_id as "stripePaymentLinkId"
         FROM crm_quotes 
@@ -27937,6 +27942,22 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
         }
       }
 
+      const pubSelectionLocked =
+        !!quote.selectionLockedAt && !quote.depositPaidAt && !["accepted", "converted"].includes(quote.status || "");
+
+      // Who the customer should write to: the person the quote is assigned
+      // to, else whoever created it. Former staff are skipped.
+      let pubContact: { name: string; email: string } | null = null;
+      for (const staffId of [quote.assignedToId, quote.createdById]) {
+        if (!staffId || pubContact) continue;
+        const [staff] = await db
+          .select({ name: crmUsers.name, email: crmUsers.email, isActive: crmUsers.isActive })
+          .from(crmUsers)
+          .where(eq(crmUsers.id, staffId))
+          .limit(1);
+        if (staff?.isActive && staff.email) pubContact = { name: staff.name, email: staff.email };
+      }
+
       let pubQuoteBilling = "";
       if (!quote.billingAddress && quote.customerId) {
         const [pubCust] = await db.select({ fullAddress: crmCustomers.fullAddress }).from(crmCustomers).where(eq(crmCustomers.id, quote.customerId)).limit(1);
@@ -27972,6 +27993,12 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
         depositChargedAmount: pubDepCharged,
         stripePaymentLinkId: quote.stripePaymentLinkId,
         depositPercentage,
+        // Signed and sent to checkout: the page shows this choice only.
+        selectionLocked: pubSelectionLocked,
+        selectionLockedAt: pubSelectionLocked ? quote.selectionLockedAt : null,
+        // The salesperson on this quote, for the contact line on the page.
+        contactName: pubContact?.name || null,
+        contactEmail: pubContact?.email || null,
       };
 
       const publicLineItems = lineItems.map((item) => ({

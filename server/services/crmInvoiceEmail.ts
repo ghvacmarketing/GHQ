@@ -1,5 +1,6 @@
 import type { CrmInvoice, CrmInvoiceLineItem, CrmUser } from "@shared/schema";
-import { ONLINE_PAYMENTS_ENABLED } from "@shared/online-payments";
+import { ONLINE_ACH_ENABLED, ONLINE_PAYMENTS_ENABLED } from "@shared/online-payments";
+import { surchargeFor, surchargeLabel } from "@shared/payment-fees";
 import { crmInvoices, crmUsers } from "@shared/schema";
 import { db } from "../db";
 import { eq, isNotNull } from "drizzle-orm";
@@ -59,6 +60,12 @@ function esc(s: string | null | undefined): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+// For text the office typed (the note, the intro and signature templates):
+// escaped, with the line breaks they pressed Enter for kept as line breaks.
+function escLines(s: string | null | undefined): string {
+  return esc(s).replace(/\r?\n/g, "<br />");
 }
 
 export interface CrmInvoiceEmailResult {
@@ -327,7 +334,16 @@ export function buildTextBody(
   if (paymentLinkUrl) {
     // Nothing requested on a job billed in stages: the link is to look, not to pay.
     const nothingDueYet = !!stageDue && stageDue.dueNowCents <= 0;
-    lines.push(`${ONLINE_PAYMENTS_ENABLED && !nothingDueYet ? "PAY ONLINE" : "VIEW INVOICE"}: ${paymentLinkUrl}`);
+    const payOnline = ONLINE_PAYMENTS_ENABLED && !nothingDueYet && balanceDue > 0;
+    lines.push(`${payOnline ? "PAY ONLINE" : "VIEW INVOICE"}: ${paymentLinkUrl}`);
+    if (payOnline) {
+      // The card fee is the customer's: added on top at checkout, never taken out of the invoice.
+      const payAmount = stageDue ? stageDue.dueNowCents / 100 : balanceDue;
+      const fee = surchargeFor("card", payAmount);
+      lines.push(
+        `${ONLINE_ACH_ENABLED ? "Bank transfer is free. " : ""}Paying by card adds a ${surchargeLabel("card")} convenience fee (${asCurrency(fee)}), so a card is charged ${asCurrency(payAmount + fee)}.`
+      );
+    }
     lines.push("");
   }
 
@@ -347,6 +363,11 @@ export function buildTextBody(
 }
 
 // Exported so the body can be rendered without sending (previews, checks).
+//
+// Same look as the quote email (crmQuoteEmail.ts): squared 4px corners,
+// hairline slate borders, the maroon kept for the accent bar, the tag and the
+// one button. The customer who signed the quote gets an invoice that plainly
+// comes from the same company.
 export function buildHtmlBody(
   invoice: CrmInvoice,
   lineItems: CrmInvoiceLineItem[],
@@ -360,54 +381,123 @@ export function buildHtmlBody(
 ): string {
   const brandName = brandDefaults.name;
   const brandColor = brandDefaults.color;
-  const logoUrl = brandDefaults.logoUrl;
-
-  const lineItemsHtml = lineItems.length > 0
-    ? lineItems.map((item) => {
-        const qty = parseFloat(item.quantity || "1");
-        return `
-          <tr>
-            <td style="padding:12px 14px;border-bottom:1px solid #e5e7eb;font-family:Arial,sans-serif;">
-              <div style="font-weight:600;color:#111827;">${esc(item.description)}</div>
-              ${item.partNumber ? `<div style="font-size:12px;color:#6b7280;">Part #: ${esc(item.partNumber)}</div>` : ""}
-            </td>
-            <td style="padding:12px 10px;text-align:center;border-bottom:1px solid #e5e7eb;color:#6b7280;font-family:Arial,sans-serif;">${qty}</td>
-            <td style="padding:12px 14px;text-align:right;border-bottom:1px solid #e5e7eb;color:#111827;font-weight:600;font-family:Arial,sans-serif;">${esc(asCurrency(item.lineTotal))}</td>
-          </tr>`;
-      }).join("")
-    : `<tr><td colspan="3" style="padding:18px;text-align:center;color:#6b7280;font-style:italic;font-family:Arial,sans-serif;">No items listed</td></tr>`;
-
-  const personalMessageHtml = personalMessage
-    ? `
-      <tr>
-        <td style="padding:0 20px 20px 20px;">
-          <div style="background:#f0f9ff;border:1px solid #bae6fd;padding:16px;border-radius:10px;">
-            <div style="font-weight:700;color:#0369a1;font-family:Arial,sans-serif;margin-bottom:8px;">A message from our team:</div>
-            <div style="color:#0c4a6e;font-family:Arial,sans-serif;line-height:1.6;">${esc(personalMessage)}</div>
-          </div>
-        </td>
-      </tr>`
-    : "";
-
-  const dueDateHtml = invoice.dueDate
-    ? `<div style="font-size:13px;color:#6b7280;margin-top:4px;">Due: ${formatDate(invoice.dueDate)}</div>`
-    : "";
 
   const amountPaid = parseFloat(invoice.amountPaid || "0");
   const balanceDue = parseFloat(invoice.balanceDue || invoice.total || "0");
   // A job billed in stages shows what is due now, not the whole balance.
   const staged = !!stageDue && balanceDue > 0;
   const dueNow = stageDue ? stageDue.dueNowCents / 100 : 0;
+  const paidInFull = balanceDue <= 0;
+  const nothingDueYet = staged && dueNow <= 0;
+  // What the Pay button collects (before any card fee).
+  const payAmount = staged ? dueNow : balanceDue;
+  const canPay = !!paymentLinkUrl && balanceDue > 0 && !nothingDueYet;
+  const cardFeeAmount = surchargeFor("card", payAmount);
+
+  const font = `font-family:Arial,Helvetica,sans-serif;`;
+  const label = `margin:0 0 4px 0;color:#94a3b8;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.14em;${font}`;
+  const value = `margin:0;color:#0f172a;font-size:15px;font-weight:700;${font}`;
+  const card = `background:#f8fafc;border:1px solid #cbd5e1;border-radius:4px;`;
+  const th = `padding:10px 14px;color:#64748b;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.14em;border-bottom:1px solid #cbd5e1;${font}`;
+  const sumLabel = `padding:7px 16px;color:#475569;font-size:14px;${font}`;
+  const sumValue = `padding:7px 16px;text-align:right;color:#0f172a;font-size:14px;${font}`;
+
+  const headline = paidInFull
+    ? "This invoice is paid in full"
+    : staged && dueNow > 0
+      ? "A payment is due on your job"
+      : "Your invoice is ready";
+
+  // The one figure that matters, next to who it is billed to.
+  const atAGlance = paidInFull
+    ? { label: "Status", value: "Paid in full", color: "#15803d", note: "" }
+    : staged
+      ? dueNow > 0
+        ? { label: "Due now", value: asCurrency(dueNow), color: brandColor, note: stageDue?.dueLabel || "" }
+        : { label: "Due now", value: "Nothing right now", color: "#0f172a", note: "" }
+      : { label: "Balance due", value: asCurrency(balanceDue), color: brandColor, note: "" };
+
+  const lineItemsHtml = lineItems.length > 0
+    ? lineItems.map((item, i) => {
+        const qty = parseFloat(item.quantity || "1");
+        const last = i === lineItems.length - 1;
+        const border = last ? "" : "border-bottom:1px solid #e2e8f0;";
+        return `
+                  <tr>
+                    <td style="padding:11px 14px;${border}${font}">
+                      <p style="margin:0;color:#0f172a;font-size:14px;font-weight:600;line-height:1.4;${font}">${esc(item.description)}</p>
+                      ${item.partNumber ? `<p style="margin:3px 0 0 0;color:#64748b;font-size:12px;${font}">Part #: ${esc(item.partNumber)}</p>` : ""}
+                    </td>
+                    <td style="padding:11px 8px;text-align:center;color:#475569;font-size:14px;vertical-align:top;${border}${font}">${qty}</td>
+                    <td style="padding:11px 14px;text-align:right;color:#0f172a;font-size:14px;font-weight:600;vertical-align:top;white-space:nowrap;${border}${font}">${esc(asCurrency(item.lineTotal))}</td>
+                  </tr>`;
+      }).join("")
+    : `<tr><td colspan="3" style="padding:18px;text-align:center;color:#64748b;font-size:14px;${font}">No items listed</td></tr>`;
 
   const headCss = `
     :root { color-scheme: light only; }
     body { margin:0; padding:0; }
     table { border-collapse:collapse; }
     @media only screen and (max-width: 600px) {
-      .container { width:100% !important; border-radius:0 !important; }
-      .px-24 { padding-left:14px !important; padding-right:14px !important; }
+      .container { width:100% !important; border-left:none !important; border-right:none !important; }
+      .px-24 { padding-left:16px !important; padding-right:16px !important; }
+      .stack-card { display:block !important; width:100% !important; box-sizing:border-box !important; margin:0 0 10px 0 !important; }
+      .gap { display:none !important; }
     }
   `;
+
+  // The button, and what paying online costs. The card fee is the customer's:
+  // it is added on top at checkout and never comes out of the invoice.
+  const feeNote = ONLINE_ACH_ENABLED
+    ? `Bank transfer is free. Paying by card adds a ${surchargeLabel("card")} convenience fee (${asCurrency(cardFeeAmount)}), so a card is charged ${asCurrency(payAmount + cardFeeAmount)}.`
+    : `Paying by card adds a ${surchargeLabel("card")} convenience fee (${asCurrency(cardFeeAmount)}), so the card is charged ${asCurrency(payAmount + cardFeeAmount)}.`;
+
+  const actionHtml = canPay
+    ? `
+          <!-- Pay button -->
+          <tr>
+            <td class="px-24" style="padding:24px 24px 8px 24px;text-align:center;">
+              <a href="${esc(paymentLinkUrl)}" style="display:inline-block;background:${brandColor};color:#ffffff;padding:15px 44px;border-radius:4px;text-decoration:none;font-weight:700;font-size:15px;letter-spacing:0.02em;${font}">${ONLINE_PAYMENTS_ENABLED ? "Pay now" : "View invoice"} &middot; ${esc(asCurrency(payAmount))}</a>
+              ${ONLINE_PAYMENTS_ENABLED
+                ? `<p style="margin:10px 0 0 0;color:#64748b;font-size:12px;line-height:1.5;${font}">${esc(feeNote)}</p>
+              <p style="margin:4px 0 0 0;color:#94a3b8;font-size:12px;${font}">Secure checkout by Stripe. Opens in your browser, no account needed.</p>`
+                : `<p style="margin:10px 0 0 0;color:#64748b;font-size:12px;line-height:1.5;${font}">Online payments are temporarily unavailable. Please call us to arrange payment.</p>`}
+            </td>
+          </tr>`
+    : paymentLinkUrl
+      ? `
+          <!-- Nothing to pay right now: the link is to look, not to pay -->
+          <tr>
+            <td class="px-24" style="padding:24px 24px 8px 24px;text-align:center;">
+              <a href="${esc(paymentLinkUrl)}" style="display:inline-block;background:${brandColor};color:#ffffff;padding:15px 44px;border-radius:4px;text-decoration:none;font-weight:700;font-size:15px;letter-spacing:0.02em;${font}">View your invoice</a>
+              <p style="margin:10px 0 0 0;color:#64748b;font-size:12px;line-height:1.5;${font}">Nothing is due right now. We'll let you know when the next payment is due.</p>
+            </td>
+          </tr>`
+      : "";
+
+  const dueRowsHtml = staged
+    ? `
+                <tr>
+                  <td style="${sumLabel}border-top:1px solid #cbd5e1;padding-top:11px;">Remaining on this job</td>
+                  <td style="${sumValue}border-top:1px solid #cbd5e1;padding-top:11px;font-weight:700;">${esc(asCurrency(balanceDue))}</td>
+                </tr>
+                <tr>
+                  <td style="padding:7px 16px 13px 16px;color:#0f172a;font-size:15px;font-weight:700;${font}">
+                    Due now${dueNow > 0 && stageDue?.dueLabel ? `<span style="display:block;margin-top:2px;color:#64748b;font-size:12px;font-weight:400;">${esc(stageDue.dueLabel)}</span>` : ""}
+                  </td>
+                  <td style="padding:7px 16px 13px 16px;text-align:right;vertical-align:top;color:${dueNow > 0 ? brandColor : "#0f172a"};font-size:${dueNow > 0 ? "18px" : "14px"};font-weight:700;white-space:nowrap;${font}">
+                    ${dueNow > 0 ? esc(asCurrency(dueNow)) : "Nothing right now"}
+                  </td>
+                </tr>`
+    : `
+                <tr>
+                  <td style="padding:11px 16px 13px 16px;border-top:1px solid #cbd5e1;color:#0f172a;font-size:15px;font-weight:700;${font}">
+                    ${paidInFull ? "Status" : "Balance due"}
+                  </td>
+                  <td style="padding:11px 16px 13px 16px;border-top:1px solid #cbd5e1;text-align:right;color:${paidInFull ? "#15803d" : brandColor};font-size:18px;font-weight:700;white-space:nowrap;${font}">
+                    ${paidInFull ? "Paid in full" : esc(asCurrency(balanceDue))}
+                  </td>
+                </tr>`;
 
   return `<!doctype html>
 <html>
@@ -417,145 +507,174 @@ export function buildHtmlBody(
   <title>Invoice ${esc(invoice.invoiceNumber)} from ${esc(brandName)}</title>
   <style type="text/css">${headCss}</style>
 </head>
-<body style="margin:0;padding:0;font-family:Arial,Segoe UI,Roboto,Helvetica,sans-serif;background-color:#f3f4f6;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f3f4f6;">
+<body style="margin:0;padding:0;font-family:Arial,Helvetica,sans-serif;background-color:#eef1f4;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#eef1f4;">
     <tr>
-      <td align="center" style="padding:20px 0;">
-        <table role="presentation" cellpadding="0" cellspacing="0" class="container" style="max-width:600px;width:100%;background-color:#ffffff;border-radius:14px;overflow:hidden;box-shadow:0 2px 8px rgba(16,24,40,0.08);">
+      <td align="center" style="padding:24px 12px;">
+        <table role="presentation" cellpadding="0" cellspacing="0" class="container" style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #cbd5e1;border-radius:4px;overflow:hidden;">
 
-          <!-- Header -->
+          <!-- Maroon accent bar -->
           <tr>
-            <td style="background:${brandColor};padding:24px 20px;text-align:center;">
-              <img src="${esc(logoUrl)}" alt="${esc(brandName)}" width="120" style="height:auto;border:0;display:inline-block;"/>
-              <h1 style="margin:16px 0 0 0;font-size:22px;font-weight:900;color:#ffffff;letter-spacing:0.3px;">Your Invoice</h1>
-            </td>
+            <td style="height:4px;background:${brandColor};font-size:0;line-height:0;">&nbsp;</td>
           </tr>
 
-          <!-- Invoice Info -->
+          <!-- Header: brand left, squared INVOICE tag right -->
           <tr>
-            <td class="px-24" style="padding:24px 20px 16px 20px;">
+            <td class="px-24" style="padding:22px 24px 18px 24px;border-bottom:1px solid #e2e8f0;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
                 <tr>
-                  <td style="vertical-align:top;">
-                    <div style="font-size:13px;color:#6b7280;">Invoice Number</div>
-                    <div style="font-size:18px;font-weight:800;color:#111827;margin-top:2px;">${esc(invoice.invoiceNumber)}</div>
+                  <td style="vertical-align:middle;">
+                    <p style="margin:0;color:#0f172a;font-size:20px;font-weight:800;letter-spacing:-0.2px;${font}">${esc(brandName)}</p>
+                    <p style="margin:5px 0 0 0;color:#64748b;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.16em;${font}">Heating &amp; Cooling &middot; Wrens, GA</p>
                   </td>
-                  <td style="text-align:right;vertical-align:top;">
-                    <div style="font-size:13px;color:#6b7280;">Date</div>
-                    <div style="font-size:15px;color:#111827;margin-top:2px;">${formatDate(invoice.createdAt)}</div>
-                    ${dueDateHtml}
+                  <td style="vertical-align:middle;text-align:right;">
+                    <span style="display:inline-block;border:1px solid ${brandColor};color:${brandColor};padding:6px 12px;border-radius:3px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.14em;${font}">Invoice</span>
                   </td>
                 </tr>
               </table>
             </td>
           </tr>
 
-          <!-- Customer Info -->
+          <!-- Reference block -->
           <tr>
-            <td class="px-24" style="padding:0 20px 20px 20px;">
-              <div style="background:#f9fafb;padding:16px;border-radius:10px;">
-                <div style="font-weight:700;color:#374151;font-family:Arial,sans-serif;margin-bottom:8px;">Bill To</div>
-                <div style="font-size:16px;font-weight:600;color:#111827;">${esc(customerName)}</div>
-              </div>
+            <td class="px-24" style="padding:20px 24px 0 24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="${card}">
+                <tr>
+                  <td style="padding:14px 16px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                      <tr>
+                        <td style="width:50%;vertical-align:top;">
+                          <p style="${label}">Invoice number</p>
+                          <p style="${value}">${esc(invoice.invoiceNumber || "")}</p>
+                        </td>
+                        <td style="width:50%;vertical-align:top;text-align:right;">
+                          <p style="${label}">Invoice date</p>
+                          <p style="${value}font-size:14px;">${esc(formatDate(invoice.createdAt))}</p>
+                        </td>
+                      </tr>
+                      ${invoice.dueDate ? `
+                      <tr>
+                        <td></td>
+                        <td style="padding-top:12px;vertical-align:top;text-align:right;">
+                          <p style="${label}">Due date</p>
+                          <p style="${value}font-size:14px;">${esc(formatDate(invoice.dueDate))}</p>
+                        </td>
+                      </tr>` : ""}
+                    </table>
+                  </td>
+                </tr>
+              </table>
             </td>
           </tr>
 
-          ${personalMessageHtml}
-
-          <!-- Line Items -->
+          <!-- Greeting -->
           <tr>
-            <td class="px-24" style="padding:0 20px 20px 20px;">
-              <h3 style="margin:0 0 12px 0;font-size:16px;font-weight:800;color:#111827;">Invoice Details</h3>
-              <table role="table" width="100%" cellpadding="0" cellspacing="0" style="background:#f9fafb;border-radius:10px;overflow:hidden;">
+            <td class="px-24" style="padding:22px 24px 4px 24px;">
+              <h2 style="margin:0;color:#0f172a;font-size:19px;font-weight:700;letter-spacing:-0.2px;${font}">${headline}</h2>
+              <p style="margin:9px 0 0 0;color:#475569;font-size:14px;line-height:1.6;${font}">
+                ${escLines(introText || "Please find your invoice details below. Thank you for your business.")}
+              </p>
+            </td>
+          </tr>
+
+          <!-- Who it is billed to, and the one figure that matters -->
+          <tr>
+            <td class="px-24" style="padding:16px 24px 0 24px;">
+              <!-- The cells are the cards, so the two are always the same height. -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:separate;border-spacing:0;">
+                <tr>
+                  <td class="stack-card" style="width:49%;vertical-align:top;${card}padding:13px 16px;">
+                    <p style="${label}">Billed to</p>
+                    <p style="${value}">${esc(customerName || "Valued Customer")}</p>
+                  </td>
+                  <td class="gap" style="width:2%;font-size:0;line-height:0;">&nbsp;</td>
+                  <td class="stack-card" style="width:49%;vertical-align:top;${card}padding:13px 16px;">
+                    <p style="${label}">${atAGlance.label}</p>
+                    <p style="${value}color:${atAGlance.color};">${esc(atAGlance.value)}</p>
+                    ${atAGlance.note ? `<p style="margin:3px 0 0 0;color:#64748b;font-size:12px;line-height:1.45;${font}">${esc(atAGlance.note)}</p>` : ""}
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          ${personalMessage ? `
+          <!-- Personal note from the sender -->
+          <tr>
+            <td class="px-24" style="padding:16px 24px 0 24px;">
+              <div style="border-left:3px solid ${brandColor};background:#f8fafc;padding:12px 14px;">
+                <p style="margin:0;color:#334155;font-size:14px;line-height:1.6;${font}">${escLines(personalMessage)}</p>
+              </div>
+            </td>
+          </tr>
+          ` : ""}
+${actionHtml}
+
+          <!-- Invoice details -->
+          <tr>
+            <td class="px-24" style="padding:22px 24px 0 24px;">
+              <p style="${label}margin-bottom:8px;">Invoice details</p>
+              <table role="table" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #cbd5e1;border-radius:4px;border-collapse:separate;border-spacing:0;overflow:hidden;">
                 <thead>
-                  <tr style="background:#e5e7eb;">
-                    <th style="padding:12px 14px;text-align:left;font-weight:700;color:#374151;font-size:13px;">Description</th>
-                    <th style="padding:12px 10px;text-align:center;font-weight:700;color:#374151;font-size:13px;">Qty</th>
-                    <th style="padding:12px 14px;text-align:right;font-weight:700;color:#374151;font-size:13px;">Price</th>
+                  <tr style="background:#f8fafc;">
+                    <th style="${th}text-align:left;">Description</th>
+                    <th style="${th}padding-left:8px;padding-right:8px;text-align:center;">Qty</th>
+                    <th style="${th}text-align:right;">Price</th>
                   </tr>
                 </thead>
-                <tbody>
-                  ${lineItemsHtml}
+                <tbody>${lineItemsHtml}
                 </tbody>
               </table>
             </td>
           </tr>
 
-          <!-- Summary -->
+          <!-- Totals -->
           <tr>
-            <td class="px-24" style="padding:0 20px 24px 20px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f9fafb;border-radius:10px;padding:16px;">
+            <td class="px-24" style="padding:12px 24px 0 24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="${card}border-collapse:separate;border-spacing:0;">
                 <tr>
-                  <td style="padding:8px 14px;color:#374151;font-family:Arial,sans-serif;">Subtotal</td>
-                  <td style="padding:8px 14px;text-align:right;color:#374151;font-family:Arial,sans-serif;">${esc(asCurrency(invoice.subtotal))}</td>
+                  <td style="${sumLabel}padding-top:12px;">Subtotal</td>
+                  <td style="${sumValue}padding-top:12px;">${esc(asCurrency(invoice.subtotal))}</td>
                 </tr>
                 ${invoice.laborTotal && parseFloat(invoice.laborTotal) > 0 ? `
                 <tr>
-                  <td style="padding:8px 14px;color:#374151;font-family:Arial,sans-serif;">Labor</td>
-                  <td style="padding:8px 14px;text-align:right;color:#374151;font-family:Arial,sans-serif;">${esc(asCurrency(invoice.laborTotal))}</td>
+                  <td style="${sumLabel}">Labor</td>
+                  <td style="${sumValue}">${esc(asCurrency(invoice.laborTotal))}</td>
                 </tr>` : ""}
-                <tr style="border-top:2px solid #e5e7eb;">
-                  <td style="padding:14px;font-weight:900;font-size:16px;color:${brandColor};font-family:Arial,sans-serif;">Total</td>
-                  <td style="padding:14px;text-align:right;font-weight:900;font-size:20px;color:${brandColor};font-family:Arial,sans-serif;">${esc(asCurrency(invoice.total))}</td>
+                <tr>
+                  <td style="${sumLabel}color:#0f172a;font-weight:700;">Total</td>
+                  <td style="${sumValue}font-weight:700;">${esc(asCurrency(invoice.total))}</td>
                 </tr>
                 ${amountPaid > 0 ? `
                 <tr>
-                  <td style="padding:8px 14px;color:#22c55e;font-family:Arial,sans-serif;">Amount Paid</td>
-                  <td style="padding:8px 14px;text-align:right;color:#22c55e;font-family:Arial,sans-serif;">-${esc(asCurrency(amountPaid))}</td>
-                </tr>` : ""}
-                ${staged ? `
-                <tr style="border-top:2px solid #e5e7eb;">
-                  <td style="padding:10px 14px;color:#374151;font-family:Arial,sans-serif;">Remaining on this job</td>
-                  <td style="padding:10px 14px;text-align:right;color:#374151;font-weight:700;font-family:Arial,sans-serif;">${esc(asCurrency(balanceDue))}</td>
-                </tr>
-                <tr>
-                  <td style="padding:14px;font-weight:900;font-size:16px;color:${dueNow > 0 ? '#dc2626' : '#374151'};font-family:Arial,sans-serif;">
-                    ${dueNow > 0 ? `Due now${stageDue?.dueLabel ? `<div style="font-weight:400;font-size:13px;color:#6b7280;margin-top:2px;">${esc(stageDue.dueLabel)}</div>` : ""}` : "Due now"}
-                  </td>
-                  <td style="padding:14px;text-align:right;font-weight:900;font-size:${dueNow > 0 ? "20px" : "15px"};color:${dueNow > 0 ? '#dc2626' : '#374151'};font-family:Arial,sans-serif;">
-                    ${dueNow > 0 ? esc(asCurrency(dueNow)) : "Nothing right now"}
-                  </td>
-                </tr>` : `
-                <tr style="border-top:2px solid #e5e7eb;">
-                  <td style="padding:14px;font-weight:900;font-size:16px;color:${balanceDue > 0 ? '#dc2626' : '#22c55e'};font-family:Arial,sans-serif;">
-                    ${balanceDue > 0 ? 'Balance Due' : 'Status'}
-                  </td>
-                  <td style="padding:14px;text-align:right;font-weight:900;font-size:20px;color:${balanceDue > 0 ? '#dc2626' : '#22c55e'};font-family:Arial,sans-serif;">
-                    ${balanceDue > 0 ? esc(asCurrency(balanceDue)) : 'PAID IN FULL'}
-                  </td>
-                </tr>`}
+                  <td style="${sumLabel}color:#15803d;">Amount paid</td>
+                  <td style="${sumValue}color:#15803d;">-${esc(asCurrency(amountPaid))}</td>
+                </tr>` : ""}${dueRowsHtml}
               </table>
             </td>
           </tr>
 
-          <!-- Pay Now Button (if balance due and payment link available) -->
-          ${paymentLinkUrl && balanceDue > 0 && (!staged || dueNow > 0) ? `
+          <!-- Questions -->
           <tr>
-            <td class="px-24" style="padding:0 20px 16px 20px;text-align:center;">
-              <a href="${esc(paymentLinkUrl)}" style="display:inline-block;background:#22c55e;color:#ffffff;padding:18px 48px;border-radius:10px;text-decoration:none;font-weight:800;font-size:18px;box-shadow:0 4px 14px rgba(34,197,94,0.3);">${ONLINE_PAYMENTS_ENABLED ? "Pay Now" : "View Invoice"} - ${esc(asCurrency(staged ? dueNow : balanceDue))}</a>
-              ${ONLINE_PAYMENTS_ENABLED
-                ? `<p style="margin:12px 0 0 0;font-size:13px;color:#6b7280;">Secure payment powered by Stripe</p>`
-                : `<p style="margin:12px 0 0 0;font-size:13px;color:#6b7280;">Online payments are temporarily unavailable. Please call us to arrange payment.</p>`}
-            </td>
-          </tr>
-          ` : ""}
-
-          <!-- CTA -->
-          <tr>
-            <td class="px-24" style="padding:0 20px 24px 20px;text-align:center;">
-              <p style="margin:0 0 16px 0;font-size:14px;color:#4b5563;">Questions about this invoice? Contact us anytime.</p>
-              <a href="tel:+17068260644" style="display:inline-block;background:${brandColor};color:#ffffff;padding:14px 32px;border-radius:8px;text-decoration:none;font-weight:700;font-size:15px;">Call Us: (706) 826-0644</a>
+            <td class="px-24" style="padding:16px 24px 24px 24px;">
+              <div style="border:1px solid #cbd5e1;border-radius:4px;padding:13px 16px;">
+                <p style="margin:0;color:#475569;font-size:13px;line-height:1.6;${font}">
+                  <strong style="color:#0f172a;">Questions?</strong> Call us at <a href="tel:+17068260644" style="color:${brandColor};font-weight:700;text-decoration:none;">(706)&nbsp;826-0644</a> or just reply to this email &mdash; it comes straight to us.
+                </p>
+              </div>
+              ${signatureText ? `
+              <p style="margin:16px 0 0 0;color:#475569;font-size:13px;line-height:1.6;${font}">${escLines(signatureText)}</p>
+              ` : ""}
             </td>
           </tr>
 
           <!-- Footer -->
           <tr>
-            <td style="background:#f3f4f6;padding:20px;text-align:center;">
-              <p style="margin:0;font-weight:700;color:#111827;font-size:14px;">${esc(brandName)}</p>
-              <p style="margin:6px 0 0 0;font-size:13px;color:#6b7280;">(706) 826-0644</p>
-              <p style="margin:4px 0 0 0;font-size:12px;color:#6b7280;">1530 Crescent Ct, Augusta, GA</p>
-              ${sentBy ? `<p style="margin:8px 0 0 0;font-size:11px;color:#9ca3af;">Sent by: ${esc(sentBy)}</p>` : ""}
-              <p style="margin:8px 0 0 0;font-size:11px;color:#9ca3af;">This is a transactional message regarding your invoice.</p>
+            <td style="background:#f8fafc;padding:18px 24px;text-align:center;border-top:1px solid #e2e8f0;">
+              <p style="margin:0;font-weight:700;color:#0f172a;font-size:13px;${font}">${esc(brandName)}</p>
+              <p style="margin:6px 0 0 0;font-size:12px;color:#64748b;${font}">(706) 826-0644 &middot; 1530 Crescent Ct, Augusta, GA</p>
+              <p style="margin:8px 0 0 0;font-size:11px;color:#94a3b8;${font}">Licensed &amp; insured &middot; Serving Augusta, GA and surrounding areas</p>
+              ${sentBy ? `<p style="margin:8px 0 0 0;font-size:11px;color:#94a3b8;${font}">Sent by: ${esc(sentBy)}</p>` : ""}
             </td>
           </tr>
 

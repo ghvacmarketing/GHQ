@@ -15,7 +15,7 @@
  *    (buildPayProgress), never stored, so cash, checks and online payments
  *    all move the schedule the same way.
  */
-import { and, asc, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { db } from "../db";
 import {
@@ -134,6 +134,24 @@ async function ensureProjectForQuote(
     .from(installPlanBlocks)
     .where(eq(installPlanBlocks.quoteId, quote.id));
   for (const b of blocks) if (b.projectId) candidates.push(b.projectId);
+  // The quote's work order may already sit on a project.
+  if (quote.workOrderId) {
+    const [wo] = await tx
+      .select({ projectId: crmWorkOrders.projectId })
+      .from(crmWorkOrders)
+      .where(eq(crmWorkOrders.id, quote.workOrderId));
+    if (wo?.projectId) candidates.push(wo.projectId);
+  }
+  // A project the office made by hand for this job but never linked to the
+  // quote: the customer's one open project with no invoice yet.
+  let matchedByHand = false;
+  if (!candidates.length) {
+    const manual = await findOpenProjectWithoutInvoice(tx, quote);
+    if (manual) {
+      candidates.push(manual);
+      matchedByHand = true;
+    }
+  }
 
   for (const id of candidates) {
     const [existing] = await tx.select().from(crmProjects).where(eq(crmProjects.id, id));
@@ -179,11 +197,51 @@ async function ensureProjectForQuote(
     userId: userId || null,
     activityType: "quote_accepted",
     title: `Quote #${quote.quoteNumber} accepted`,
-    description: `Job price ${centsToMoney(jobTotalCents)}. One invoice with a payment schedule was created for this project.`,
-    metadata: { quoteId: quote.id, jobTotalCents },
+    description:
+      `Job price ${centsToMoney(jobTotalCents)}. One invoice with a payment schedule was created for this project.` +
+      (matchedByHand
+        ? " GHQ put it on this project because it was the customer's only open project without an invoice. If that is the wrong one, use Change project on the invoice."
+        : ""),
+    metadata: { quoteId: quote.id, jobTotalCents, matchedByHand },
   });
 
   return projectId!;
+}
+
+/** Projects still being worked: anything not finished, cancelled or archived. */
+const OPEN_PROJECT_STATUSES = ["lead", "proposal_sent", "equipment_ordered", "equipment_arrived", "in_progress"];
+
+/**
+ * The customer's single open project that has no invoice and no other sold
+ * quote on it, or null. Two or more would be a guess, so then none is used
+ * and a new project is created (the office can move the invoice afterwards).
+ */
+async function findOpenProjectWithoutInvoice(tx: Tx, quote: CrmQuote): Promise<string | null> {
+  const customerId = quote.customerId || quote.accountId || null;
+  if (!customerId) return null;
+  const propertyId = quote.propertyId || quote.siteId || null;
+  const open = await tx
+    .select({ id: crmProjects.id, propertyId: crmProjects.propertyId })
+    .from(crmProjects)
+    .where(and(eq(crmProjects.customerId, customerId), inArray(crmProjects.status, OPEN_PROJECT_STATUSES as any)));
+  const free: string[] = [];
+  for (const p of open) {
+    if (propertyId && p.propertyId && p.propertyId !== propertyId) continue;
+    const [invoiced] = await tx
+      .select({ id: crmInvoices.id })
+      .from(crmInvoices)
+      .where(and(eq(crmInvoices.projectId, p.id), ne(crmInvoices.status, "void")))
+      .limit(1);
+    if (invoiced) continue;
+    const [sold] = await tx
+      .select({ id: crmQuotes.id })
+      .from(crmQuotes)
+      .where(and(eq(crmQuotes.projectId, p.id), ne(crmQuotes.id, quote.id), inArray(crmQuotes.status, ["accepted", "converted"] as any)))
+      .limit(1);
+    if (sold) continue;
+    free.push(p.id);
+  }
+  return free.length === 1 ? free[0] : null;
 }
 
 export interface CreateProgressOpts {
@@ -276,11 +334,11 @@ export async function createProgressInvoice(tx: Tx, quote: CrmQuote, opts: Creat
   const pct = Math.min(100, Math.max(1, opts.depositPct || 50));
   const planned = opts.depositBaseCents ?? Math.round((jobTotalCents * pct) / 100);
   const depositCents = Math.min(jobTotalCents, Math.max(0, planned));
-  const stageRows: Array<{ name: string; amountCents: number; requested: boolean }> = [];
-  if (depositCents > 0) stageRows.push({ name: `Deposit (${pct}%)`, amountCents: depositCents, requested: true });
+  const stageRows: Array<{ name: string; amountCents: number; requested: boolean; isDeposit: boolean }> = [];
+  if (depositCents > 0) stageRows.push({ name: `Deposit (${pct}%)`, amountCents: depositCents, requested: true, isDeposit: true });
   if (jobTotalCents - depositCents > 0) {
     // With no deposit at all the whole job is the single, due stage.
-    stageRows.push({ name: "Remaining balance", amountCents: jobTotalCents - depositCents, requested: depositCents <= 0 });
+    stageRows.push({ name: "Remaining balance", amountCents: jobTotalCents - depositCents, requested: depositCents <= 0, isDeposit: false });
   }
   await tx.insert(crmInvoiceStages).values(
     stageRows.map((s, i) => ({
@@ -290,6 +348,7 @@ export async function createProgressInvoice(tx: Tx, quote: CrmQuote, opts: Creat
       amountCents: s.amountCents,
       requestedAt: s.requested ? now : null,
       requestedById: s.requested ? opts.createdById || null : null,
+      isDeposit: s.isDeposit,
     })),
   );
 
@@ -384,6 +443,9 @@ function centsFromInput(input: StageInput, jobTotalCents: number): number | null
   return null;
 }
 
+const DEPOSIT_LOCKED_MESSAGE =
+  "The required deposit is fixed. It can't be renamed, changed or removed. Plan the rest of the job in the stages after it.";
+
 /** Nothing about a schedule may change while a payment is in flight. */
 async function settleOpenCheckouts(invoiceId: string): Promise<void> {
   const { closeOpenCheckouts } = await import("./core");
@@ -424,6 +486,9 @@ export async function addStage(invoiceId: string, input: StageInput): Promise<Pa
     const cents = centsFromInput(input, progress.jobTotalCents);
     if (cents === null || cents <= 0) throw new StageError(400, "bad_amount", "Enter an amount or a percent for the stage.");
     const last = stages[stages.length - 1];
+    if (last.isDeposit) {
+      throw new StageError(400, "deposit_locked", "The required deposit covers the whole job, so there is nothing left to split into stages.");
+    }
     if (cents >= last.amountCents) {
       throw new StageError(
         400,
@@ -444,6 +509,7 @@ export async function addStage(invoiceId: string, input: StageInput): Promise<Pa
       // Carved out of money the customer was already asked for: still due.
       requestedAt: last.requestedAt,
       requestedById: last.requestedById,
+      isDeposit: false,
     });
   });
   return currentProgress(invoiceId);
@@ -460,6 +526,7 @@ export async function updateStage(invoiceId: string, stageId: string, input: Sta
     const view = progress.stages[idx];
     const last = stages[stages.length - 1];
     const now = new Date();
+    if (stage.isDeposit) throw new StageError(400, "deposit_locked", DEPOSIT_LOCKED_MESSAGE);
 
     const set: Record<string, any> = { updatedAt: now };
     if (input.name !== undefined) {
@@ -503,6 +570,7 @@ export async function deleteStage(invoiceId: string, stageId: string): Promise<P
     if (idx < 0) throw new StageError(404, "not_found", "That stage no longer exists.");
     const stage = stages[idx];
     const last = stages[stages.length - 1];
+    if (stage.isDeposit) throw new StageError(400, "deposit_locked", DEPOSIT_LOCKED_MESSAGE);
     if (stage.id === last.id) {
       throw new StageError(400, "last_stage", `"${stage.name}" holds whatever is left and can't be removed. Remove the stage before it, or rename this one.`);
     }
@@ -544,6 +612,9 @@ export async function cancelStageRequest(invoiceId: string, stageId: string): Pr
     const idx = stages.findIndex((s) => s.id === stageId);
     if (idx < 0) throw new StageError(404, "not_found", "That stage no longer exists.");
     if (progress.stages[idx].state === "paid") throw new StageError(400, "stage_paid", "This stage is already paid.");
+    if (stages[idx].isDeposit) {
+      throw new StageError(400, "deposit_locked", "The required deposit stays due until it is paid. It can't be un-requested.");
+    }
     const now = new Date();
     for (let i = idx; i < stages.length; i++) {
       if (!stages[i].requestedAt || progress.stages[i].state === "paid") continue;
@@ -554,6 +625,131 @@ export async function cancelStageRequest(invoiceId: string, stageId: string): Pr
     }
   });
   return currentProgress(invoiceId);
+}
+
+// ── The invoice's project ───────────────────────────────────────────────
+
+export interface ProjectChoice {
+  id: string;
+  projectNumber: number | null;
+  title: string | null;
+  status: string | null;
+  current: boolean;
+}
+
+/** The customer's projects, newest first, for the "Change project" picker. */
+export async function listProjectChoices(
+  invoiceId: string,
+): Promise<{ currentProjectId: string | null; projects: ProjectChoice[] }> {
+  const [invoice] = await db.select().from(crmInvoices).where(eq(crmInvoices.id, invoiceId));
+  if (!invoice) throw new StageError(404, "not_found", "Invoice not found.");
+  const currentProjectId = invoice.projectId || null;
+  if (!invoice.customerId) return { currentProjectId, projects: [] };
+  const rows = await db
+    .select({ id: crmProjects.id, projectNumber: crmProjects.projectNumber, title: crmProjects.title, status: crmProjects.status })
+    .from(crmProjects)
+    .where(eq(crmProjects.customerId, invoice.customerId))
+    .orderBy(desc(crmProjects.createdAt))
+    .limit(100);
+  return {
+    currentProjectId,
+    projects: rows.map((r) => ({
+      id: r.id,
+      projectNumber: r.projectNumber ?? null,
+      title: r.title ?? null,
+      status: (r.status as string) ?? null,
+      current: r.id === currentProjectId,
+    })),
+  };
+}
+
+/**
+ * Put a job's one invoice on another of the customer's projects (one the
+ * office made by hand, say). Its quote and any planner blocks follow, so the
+ * job never ends up split across two projects.
+ */
+export async function moveInvoiceToProject(
+  invoiceId: string,
+  projectId: string,
+  userId: string | null,
+): Promise<{ projectId: string; moved: boolean }> {
+  return db.transaction(async (tx) => {
+    const [invoice] = await tx.select().from(crmInvoices).where(eq(crmInvoices.id, invoiceId)).for("update");
+    if (!invoice) throw new StageError(404, "not_found", "Invoice not found.");
+    if (!invoice.progressBilling) throw new StageError(400, "not_progress", "Only an invoice with a payment schedule can be moved this way.");
+    if (invoice.status === "void") throw new StageError(400, "void", "This invoice has been voided.");
+    const [project] = await tx.select().from(crmProjects).where(eq(crmProjects.id, projectId));
+    if (!project) throw new StageError(404, "project_not_found", "That project no longer exists.");
+    if (invoice.customerId && project.customerId && project.customerId !== invoice.customerId) {
+      throw new StageError(400, "wrong_customer", "That project belongs to a different customer.");
+    }
+    if (invoice.projectId === project.id) return { projectId: project.id, moved: false };
+
+    const fromId = invoice.projectId || null;
+    const now = new Date();
+    await tx.update(crmInvoices).set({ projectId: project.id, updatedAt: now }).where(eq(crmInvoices.id, invoice.id));
+
+    let quoteNumber: string | null = null;
+    if (invoice.quoteId) {
+      const [q] = await tx
+        .update(crmQuotes)
+        .set({ projectId: project.id, updatedAt: now })
+        .where(eq(crmQuotes.id, invoice.quoteId))
+        .returning({ quoteNumber: crmQuotes.quoteNumber });
+      quoteNumber = q?.quoteNumber ? String(q.quoteNumber) : null;
+      await tx
+        .update(installPlanBlocks)
+        .set({ projectId: project.id, updatedAt: now })
+        .where(
+          and(
+            eq(installPlanBlocks.quoteId, invoice.quoteId),
+            fromId ? eq(installPlanBlocks.projectId, fromId) : isNull(installPlanBlocks.projectId),
+          ),
+        );
+    }
+
+    // The job is sold: a project still in the sales stages moves into
+    // fulfillment, as it does when a quote is accepted onto it.
+    const stages = await listStages(invoice.id, tx);
+    const jobTotalCents = stages.reduce((sum, s) => sum + Math.max(0, s.amountCents), 0);
+    const set: Record<string, any> = { updatedAt: now };
+    if (!project.approvedAt) set.approvedAt = now;
+    if (!project.expectedValue && jobTotalCents > 0) set.expectedValue = dollars(jobTotalCents);
+    if (project.status === "lead" || project.status === "proposal_sent") set.status = "equipment_ordered";
+    await tx.update(crmProjects).set(set).where(eq(crmProjects.id, project.id));
+
+    const label = `Invoice ${invoice.invoiceNumber}${quoteNumber ? ` (Quote #${quoteNumber})` : ""}`;
+    await tx.insert(projectActivities).values({
+      projectId: project.id,
+      userId: userId || null,
+      activityType: "invoice_moved",
+      title: `${label} moved to this project`,
+      description: `The job's invoice and its payment schedule are now on this project.`,
+      metadata: { invoiceId: invoice.id, quoteId: invoice.quoteId || null, fromProjectId: fromId },
+    } as any);
+    if (fromId) {
+      await tx.insert(projectActivities).values({
+        projectId: fromId,
+        userId: userId || null,
+        activityType: "invoice_moved",
+        title: `${label} moved to project #${project.projectNumber}`,
+        description: `The job's invoice is no longer on this project.`,
+        metadata: { invoiceId: invoice.id, quoteId: invoice.quoteId || null, toProjectId: project.id },
+      } as any);
+    }
+    return { projectId: project.id, moved: true };
+  });
+}
+
+/**
+ * A quote's job was put on a project somewhere else in GHQ (the Install
+ * Planner's "Sold", for one): its invoice follows. Does nothing for a quote
+ * that has no invoice yet; acceptance finds the project by itself.
+ */
+export async function syncQuoteToProject(quoteId: string, projectId: string, userId: string | null): Promise<void> {
+  const invoice = await findProgressInvoiceForQuote(quoteId);
+  if (!invoice || invoice.projectId === projectId) return;
+  await moveInvoiceToProject(invoice.id, projectId, userId);
 }
 
 /** Staff view: the schedule for one invoice, or null if it has none. */

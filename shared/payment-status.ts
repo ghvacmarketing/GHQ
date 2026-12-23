@@ -93,6 +93,8 @@ export interface PayStageView {
   /** paid = fully covered; due = the office asked for it; upcoming = not yet. */
   state: "paid" | "due" | "upcoming";
   requestedAt: string | null;
+  /** The required deposit: fixed, the office can't change or remove it. */
+  locked: boolean;
 }
 
 /** Where a progress invoice stands. Fees are never part of these numbers. */
@@ -113,7 +115,7 @@ export interface PayProgress {
  * exactly when the money received reaches it.
  */
 export function buildPayProgress(
-  stages: Array<{ id: string; name: string; amountCents: number; requestedAt: Date | string | null }>,
+  stages: Array<{ id: string; name: string; amountCents: number; requestedAt: Date | string | null; isDeposit?: boolean | null }>,
   balanceCents: number,
 ): PayProgress {
   const jobTotalCents = stages.reduce((sum, s) => sum + Math.max(0, s.amountCents), 0);
@@ -144,6 +146,7 @@ export function buildPayProgress(
       paidCents: stagePaid,
       state: fullyPaid ? "paid" : requested ? "due" : "upcoming",
       requestedAt: s.requestedAt ? new Date(s.requestedAt).toISOString() : null,
+      locked: !!s.isDeposit,
     };
   });
   const dueNowCents = Math.max(0, dueThroughCents - paidCents);
@@ -200,6 +203,7 @@ export interface PayCheckoutReply {
     | "cannot_confirm"
     | "busy"
     | "signature_required"
+    | "selection_locked"
     | "not_found"
     | "error";
   error?: string;

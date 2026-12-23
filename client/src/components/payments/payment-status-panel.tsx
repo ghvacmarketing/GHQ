@@ -6,7 +6,7 @@
 //
 // Toasts announce each change; this panel is what stays on the page.
 
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Circle, CircleDot, Clock, CreditCard, Landmark, Loader2, Lock, Phone, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -24,6 +24,13 @@ import {
 import type { PaymentController } from "@/lib/payments";
 
 const BRAND_COLOR = "#711419";
+
+// Pages drawn in the quote's squared style (the public invoice page) ask for
+// 4px corners; everywhere else keeps the rounder default.
+const SquareLook = createContext(false);
+function useCorner(): string {
+  return useContext(SquareLook) ? "rounded-[4px]" : "rounded-xl";
+}
 
 function when(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -57,9 +64,10 @@ function Shell({
     danger: "text-red-900",
     neutral: "text-slate-900",
   } as const;
+  const corner = useCorner();
   return (
     <div
-      className={cn("rounded-xl border p-4 sm:p-5", tones[tone])}
+      className={cn("border p-4 sm:p-5", corner, tones[tone])}
       role="status"
       aria-live="polite"
       data-testid={testId}
@@ -90,10 +98,16 @@ function Details({ rows }: { rows: Array<[string, string | null | undefined]> })
   );
 }
 
-function receiptRows(a: PayAttemptView, dateLabel: string, date: string | null): Array<[string, string | null]> {
+function receiptRows(
+  a: PayAttemptView,
+  dateLabel: string,
+  date: string | null,
+  // On a job paid in stages this is one payment of several, so it says so.
+  amountLabel = "Amount",
+): Array<[string, string | null]> {
   return [
     // Net of any refund, so the receipt never shows money we sent back.
-    ["Amount", centsToMoney(netPaidCents(a))],
+    [amountLabel, centsToMoney(netPaidCents(a))],
     [dateLabel, when(date)],
     ["Paid with", paymentMethodLabel(a)],
     ["Confirmation", a.confirmation],
@@ -134,22 +148,28 @@ function RefundNotice({ status }: { status: PayStatus }) {
   );
 }
 
-const STAGE_PILL = {
-  paid: { label: "Paid", className: "bg-green-100 text-green-800" },
-  due: { label: "Due now", className: "bg-amber-100 text-amber-900" },
-  upcoming: { label: "Not due yet", className: "bg-slate-100 text-slate-600" },
+const STAGE_STATE = {
+  paid: { label: "Paid", text: "text-green-700", pill: "bg-green-100 text-green-800" },
+  due: { label: "Due now", text: "text-amber-700", pill: "bg-amber-100 text-amber-900" },
+  upcoming: { label: "Not due yet", text: "text-slate-500", pill: "bg-slate-100 text-slate-600" },
 } as const;
 
 /**
  * A job paid in stages: how much is in, and where each stage stands. The
  * numbers are the job price only (card fees are never part of them).
+ * `bare` drops the frame, for pages that place it inside a card of their own.
  */
-export function PaymentProgress({ progress, className }: { progress: PayProgress; className?: string }) {
+export function PaymentProgress({ progress, className, bare }: { progress: PayProgress; className?: string; bare?: boolean }) {
+  const corner = useCorner();
   const pct = progress.jobTotalCents > 0 ? Math.min(100, Math.round((progress.paidCents / progress.jobTotalCents) * 100)) : 0;
   return (
-    <div className={cn("rounded-xl border border-slate-200 bg-white p-4 sm:p-5", className)} data-testid="pay-progress">
+    <section
+      className={cn(!bare && cn("border border-slate-200 bg-white p-4 sm:p-5", corner), className)}
+      aria-label="Payment schedule"
+      data-testid="pay-progress"
+    >
       <div className="flex items-baseline justify-between gap-3">
-        <p className="text-sm font-semibold text-slate-900">Payment progress</p>
+        <h3 className="text-sm font-semibold text-slate-900">Payment schedule</h3>
         <p className="text-sm tabular-nums text-slate-500" data-testid="pay-progress-percent">
           {pct}% paid
         </p>
@@ -159,7 +179,7 @@ export function PaymentProgress({ progress, className }: { progress: PayProgress
         <span className="tabular-nums">{centsToMoney(progress.jobTotalCents)}</span> job price
       </p>
       <div
-        className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-slate-100"
+        className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100"
         role="progressbar"
         aria-label="Amount paid toward the job price"
         aria-valuemin={0}
@@ -168,32 +188,85 @@ export function PaymentProgress({ progress, className }: { progress: PayProgress
       >
         <div className="h-full rounded-full bg-green-600 transition-[width] duration-500 motion-reduce:transition-none" style={{ width: `${pct}%` }} />
       </div>
-      <ul className="mt-3 divide-y divide-slate-100">
+      <ol className="mt-2 divide-y divide-slate-100">
         {progress.stages.map((s) => {
-          const pill = STAGE_PILL[s.state];
+          const st = STAGE_STATE[s.state];
           return (
-            <li key={s.id} className="flex items-center gap-3 py-2.5" data-testid={`pay-stage-${s.state}`}>
+            <li key={s.id} className="flex items-start gap-3 py-3 last:pb-0" data-testid={`pay-stage-${s.state}`}>
               {s.state === "paid" ? (
-                <CheckCircle2 className="h-5 w-5 shrink-0 text-green-600" aria-hidden />
+                <CheckCircle2 className="mt-px h-5 w-5 shrink-0 text-green-600" aria-hidden />
               ) : s.state === "due" ? (
-                <CircleDot className="h-5 w-5 shrink-0 text-amber-600" aria-hidden />
+                <CircleDot className="mt-px h-5 w-5 shrink-0 text-amber-600" aria-hidden />
               ) : (
-                <Circle className="h-5 w-5 shrink-0 text-slate-300" aria-hidden />
+                <Circle className="mt-px h-5 w-5 shrink-0 text-slate-300" aria-hidden />
               )}
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium leading-snug text-slate-900">{s.name}</p>
+                {/* Phones: the state sits under the name, so every amount lines up on the right. */}
+                <p className={cn("mt-0.5 text-xs font-medium sm:hidden", st.text)}>{st.label}</p>
                 {s.state !== "paid" && s.paidCents > 0 && (
-                  <p className="text-xs text-slate-500">{centsToMoney(s.paidCents)} of this is already paid</p>
+                  <p className="mt-0.5 text-xs text-slate-500">{centsToMoney(s.paidCents)} of this is already paid</p>
                 )}
               </div>
-              <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-3">
-                <span className="text-sm font-medium tabular-nums text-slate-900">{centsToMoney(s.amountCents)}</span>
-                <span className={cn("rounded-full px-2 py-0.5 text-xs font-medium", pill.className)}>{pill.label}</span>
-              </div>
+              <span className="shrink-0 text-sm font-semibold tabular-nums text-slate-900">{centsToMoney(s.amountCents)}</span>
+              {/* Wider screens: a fixed column for the state, so the amounts form one column too. */}
+              <span className="hidden w-[5.75rem] shrink-0 justify-end sm:flex">
+                <span className={cn("rounded-full px-2 py-0.5 text-xs font-medium", st.pill)}>{st.label}</span>
+              </span>
             </li>
           );
         })}
-      </ul>
+      </ol>
+    </section>
+  );
+}
+
+/**
+ * What is being asked for right now and, when a card is the only way to pay
+ * here, exactly what the card will be charged: the amount owed, the
+ * convenience fee on top, and the total. The fee is never folded into the
+ * amount owed.
+ */
+function AmountDue({ status }: { status: PayStatus }) {
+  const corner = useCorner();
+  const stageLabel = status.progress?.dueLabel || null;
+  const only = status.options.length === 1 ? status.options[0] : null;
+  const fee = only && only.surchargeCents > 0 ? only : null;
+  if (!stageLabel && !fee) return null;
+  const baseCents = only ? only.baseCents : status.progress?.dueNowCents ?? status.amountDueCents;
+  return (
+    <div
+      className={cn("border p-4", corner, stageLabel ? "border-amber-200 bg-amber-50" : "border-slate-200 bg-slate-50")}
+      data-testid="pay-panel-due-now"
+    >
+      {stageLabel && <p className="text-sm font-semibold text-amber-900">Due now</p>}
+      <dl className={cn("space-y-1.5 text-sm", stageLabel && "mt-2")}>
+        <div className="flex items-baseline justify-between gap-4">
+          <dt className="min-w-0 text-slate-700">{stageLabel || "Amount due"}</dt>
+          <dd className="shrink-0 font-medium tabular-nums text-slate-900" data-testid="text-pay-base">
+            {centsToMoney(baseCents)}
+          </dd>
+        </div>
+        {fee && (
+          <>
+            <div className="flex items-baseline justify-between gap-4">
+              <dt className="min-w-0 text-slate-700">
+                {fee.method === "card" ? "Card" : "Bank transfer"} convenience fee ({surchargeLabel(fee.method)})
+              </dt>
+              <dd className="shrink-0 font-medium tabular-nums text-slate-900" data-testid="text-pay-fee">
+                +{centsToMoney(fee.surchargeCents)}
+              </dd>
+            </div>
+            <div className={cn("flex items-baseline justify-between gap-4 border-t pt-2", stageLabel ? "border-amber-200" : "border-slate-200")}>
+              <dt className="min-w-0 font-semibold text-slate-900">Total by {fee.method === "card" ? "card" : "bank transfer"}</dt>
+              <dd className="shrink-0 text-base font-bold tabular-nums text-slate-900" data-testid="text-pay-total">
+                {centsToMoney(fee.amountCents)}
+              </dd>
+            </div>
+          </>
+        )}
+      </dl>
+      {stageLabel && <p className="mt-2 text-xs text-amber-900">This pays only what is due now, not the rest of the job.</p>}
     </div>
   );
 }
@@ -216,6 +289,13 @@ interface Props {
   onPay?: (method: PaymentMethod) => void;
   /** Render nothing when there is simply nothing to pay here. */
   hideWhenUnavailable?: boolean;
+  /** The page shows the payment schedule itself (see PaymentProgress). */
+  hideProgress?: boolean;
+  /** The page already says "your checkout is open" somewhere else: show only
+   *  the buttons for that state, not the notice a second time. */
+  quietWhenOpen?: boolean;
+  /** Squared 4px corners, for pages drawn in the quote's style. */
+  square?: boolean;
   className?: string;
 }
 
@@ -223,6 +303,8 @@ function DefaultPayButtons({ status, opening, disabled, start }: PayButtonsConte
   const ach = status.options.find((o) => o.method === "ach");
   const card = status.options.find((o) => o.method === "card");
   const single = status.options.length === 1 && card && card.surchargeCents === 0;
+  // One method with a fee: the box above the button already itemises it.
+  const itemised = status.options.length === 1 && !!card && card.surchargeCents > 0;
   const lockedLabel = (
     <>
       <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -231,6 +313,7 @@ function DefaultPayButtons({ status, opening, disabled, start }: PayButtonsConte
   );
   return (
     <div className="space-y-3">
+      <AmountDue status={status} />
       {ach && (
         <Button
           type="button"
@@ -266,35 +349,45 @@ function DefaultPayButtons({ status, opening, disabled, start }: PayButtonsConte
           )}
         </Button>
       )}
-      {card && card.surchargeCents > 0 && (
-        <p className="text-center text-xs text-slate-500">
+      {card && card.surchargeCents > 0 && !itemised && (
+        <p className="text-center text-xs text-slate-600">
           {ach ? "Bank transfer has no fee. " : ""}Card payments include a {surchargeLabel("card")} convenience fee (
           {centsToMoney(card.surchargeCents)}).
         </p>
       )}
-      <p className="flex items-center justify-center gap-1.5 text-center text-xs text-slate-500">
-        <Lock className="h-3 w-3" /> Secure checkout by Stripe. You can only be charged once.
+      <p className="text-balance text-center text-xs text-slate-600">
+        <Lock className="mr-1 inline h-3 w-3 align-[-1px]" aria-hidden />
+        Secure checkout by Stripe. You can only be charged once.
       </p>
     </div>
   );
 }
 
 export function PaymentStatusPanel(props: Props) {
+  return (
+    <SquareLook.Provider value={!!props.square}>
+      <PaymentStatusStack {...props} />
+    </SquareLook.Provider>
+  );
+}
+
+function PaymentStatusStack(props: Props) {
   const status = props.pay.status;
-  const progress = !props.pay.loading ? status?.progress || null : null;
+  const progress = !props.pay.loading && !props.hideProgress ? status?.progress || null : null;
   const stacked = !props.pay.loading && (!!status?.refund || !!progress);
   const body = <PaymentStatusBody {...props} className={stacked ? undefined : props.className} />;
   if (!stacked || !status) return body;
+  // What to do now comes first; the schedule is the context under it.
   return (
     <div className={cn("space-y-4", props.className)}>
       {status.refund && <RefundNotice status={status} />}
-      {progress && <PaymentProgress progress={progress} />}
       {body}
+      {progress && <PaymentProgress progress={progress} />}
     </div>
   );
 }
 
-function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhenUnavailable, className }: Props) {
+function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhenUnavailable, quietWhenOpen, className }: Props) {
   const { status, opening, returning, loading } = pay;
 
   if (loading || !status) {
@@ -332,7 +425,7 @@ function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhen
           <Shell tone="success" icon={<CheckCircle2 className="h-6 w-6 text-green-600" />} title="Paid. Thank you!" testId="pay-panel-paid">
             <p className="mt-1 text-sm text-green-800">You're all set. Nothing else is due for this, and you do not need to pay again.</p>
             {a ? (
-              <Details rows={receiptRows(a, "Paid on", a.paidAt || status.paidAt)} />
+              <Details rows={receiptRows(a, "Paid on", a.paidAt || status.paidAt, status.progress ? "This payment" : "Amount")} />
             ) : (
               <Details rows={[["Paid on", when(status.paidAt)]]} />
             )}
@@ -347,7 +440,7 @@ function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhen
             <p className="mt-1 text-sm text-amber-900">
               It clears in 3 to 5 business days. <span className="font-semibold">You do not need to pay again.</span> We'll email you when it clears.
             </p>
-            {a && <Details rows={receiptRows(a, "Submitted", a.createdAt)} />}
+            {a && <Details rows={receiptRows(a, "Submitted", a.createdAt, status.progress ? "This payment" : "Amount")} />}
           </Shell>
         </div>
       );
@@ -364,6 +457,7 @@ function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhen
       );
 
     case "checkout_open":
+      if (quietWhenOpen) return <div className={className}>{buttons()}</div>;
       return (
         <div className={cn("space-y-4", className)}>
           <Shell tone="info" icon={<Lock className="h-6 w-6 text-sky-600" />} title="Your secure checkout is open" testId="pay-panel-checkout-open">
@@ -385,15 +479,8 @@ function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhen
               </p>
             </Shell>
           )}
-          {status.progress?.dueLabel && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50 p-4" data-testid="pay-panel-due-now">
-              <p className="text-sm text-amber-900">Due now</p>
-              <p className="mt-0.5 text-base font-semibold text-amber-950">
-                {status.progress.dueLabel} · <span className="tabular-nums">{centsToMoney(status.progress.dueNowCents)}</span>
-              </p>
-              <p className="mt-1 text-sm text-amber-900">This pays only what is due now, not the rest of the job.</p>
-            </div>
-          )}
+          {/* Pages with their own buttons still say what is being asked for. */}
+          {renderPayButtons && <AmountDue status={{ ...status, options: [] }} />}
           <div data-testid="pay-panel-payable">{buttons()}</div>
         </div>
       );
@@ -418,7 +505,7 @@ function PaymentStatusBody({ pay, renderPayButtons, payDisabled, onPay, hideWhen
                 <p className="mt-1 text-sm text-green-800">
                   Nothing else is due right now, and <span className="font-semibold">you do not need to pay again.</span> We'll let you know when the next payment is due.
                 </p>
-                <Details rows={receiptRows(last, "Paid on", last.paidAt)} />
+                <Details rows={receiptRows(last, "Paid on", last.paidAt, "This payment")} />
               </Shell>
             ) : (
               <Shell tone="neutral" icon={<Clock className="h-6 w-6 text-slate-500" />} title="Nothing is due right now" testId="pay-panel-nothing-due">

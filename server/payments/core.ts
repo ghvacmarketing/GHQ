@@ -70,6 +70,7 @@ import {
   syncQuoteDepositFromInvoice,
 } from "./progress";
 import { alertOffice, sendCustomerNotice, type NoticeContext } from "./notices";
+import { isSelectionLocked, selectionLockedMessage } from "./quote-lock";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -308,7 +309,11 @@ async function planQuoteDeposit(quoteId: string, selectedOptionInput?: string | 
   const [quote] = await db.select().from(crmQuotes).where(eq(crmQuotes.id, quoteId));
   if (!quote) return missingPlan("quote_deposit", quoteId);
 
-  const selectedOption = (selectedOptionInput ?? quote.selectedOption ?? "") || null;
+  // Once the customer has signed and gone to checkout their choice is fixed
+  // (./quote-lock.ts): every plan is for that option, whatever is asked for.
+  const selectedOption = isSelectionLocked(quote)
+    ? quote.selectedOption || null
+    : (selectedOptionInput ?? quote.selectedOption ?? "") || null;
   let total = parseFloat(quote.total?.toString() || "0") || 0;
   let optionDescription = quote.title || "HVAC Installation";
   if (selectedOption) {
@@ -1481,6 +1486,23 @@ export async function issueCheckout(input: IssueInput): Promise<PayCheckoutReply
   const status = () => getPayStatus(kind, targetId, { selectedOption: input.selectedOption });
 
   if (!ONLINE_PAYMENTS_ENABLED) return blocked("off", await status(), ONLINE_PAYMENTS_OFF_MESSAGE);
+
+  // A signed choice is held: no checkout for any other option (an old tab,
+  // a second device, or a staff screen), until the office resets it.
+  if (kind === "quote_deposit" && input.selectedOption) {
+    const [held] = await db
+      .select({
+        selectionLockedAt: crmQuotes.selectionLockedAt,
+        status: crmQuotes.status,
+        depositPaidAt: crmQuotes.depositPaidAt,
+        selectedOption: crmQuotes.selectedOption,
+      })
+      .from(crmQuotes)
+      .where(eq(crmQuotes.id, targetId));
+    if (held && isSelectionLocked(held) && (held.selectedOption || null) !== input.selectedOption) {
+      return blocked("selection_locked", await status(), selectionLockedMessage(held.selectedOption || null));
+    }
+  }
 
   let plan = await planCharge(kind, targetId, { selectedOption: input.selectedOption });
   if (!plan.found) return blocked("not_found", await status(), "We couldn't find this record.");

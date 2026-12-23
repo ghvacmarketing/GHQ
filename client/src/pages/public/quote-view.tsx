@@ -10,12 +10,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { sanitizeHtml } from "@/lib/sanitize-html";
-import { CheckCircle2, FileText, AlertCircle, Loader2, CreditCard, ExternalLink, Landmark, Tag } from "lucide-react";
+import { CheckCircle2, FileText, AlertCircle, Loader2, CreditCard, ExternalLink, Landmark, Lock, Tag } from "lucide-react";
 import { isDiscountLineItem, summarizeOptionItems } from "@/components/quote-presentation";
 import { surchargeFor, surchargeLabel, type PaymentMethod } from "@shared/payment-fees";
 import { centsToMoney } from "@shared/payment-status";
 import { PaymentStatusPanel } from "@/components/payments/payment-status-panel";
-import { ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
+import { OFFICE_PHONE, ONLINE_PAYMENTS_OFF_MESSAGE } from "@shared/online-payments";
 import { payEndpoints, usePayment } from "@/lib/payments";
 import type { CrmQuote, CrmQuoteLineItem } from "@shared/schema";
 import ghvacLogo from "@assets/ghvac-logo.png";
@@ -446,7 +446,9 @@ export default function PublicQuoteView() {
   const [printedName, setPrintedName] = useState("");
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [isAccepted, setIsAccepted] = useState(false);
-  const [selectedOption, setSelectedOption] = useState<string | null>(null);
+  // What the customer has tapped on this visit. Once they sign and continue
+  // to checkout the server holds that choice (see `selectedOption` below).
+  const [pickedOption, setPickedOption] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("card");
 
   const { data, isLoading, error, refetch } = useQuery<PublicQuoteData>({
@@ -505,7 +507,14 @@ export default function PublicQuoteView() {
   // Handle both database format (custom_install) and display format (Custom Install)
   const quoteTypeNormalized = quote?.quoteType?.toLowerCase().replace(/\s+/g, '_') || "";
   const isInstallQuote = ["custom_install", "proposal", "custom_service"].includes(quoteTypeNormalized);
-  
+
+  // Signed and sent to checkout: the server holds that choice and signature
+  // until the deposit is paid or the office resets it. The page then shows
+  // only that choice and a way on to payment, never the picker again.
+  const selectionLocked = !!(quote as any)?.selectionLocked;
+  const selectedOption = selectionLocked ? quote?.selectedOption || null : pickedOption;
+  const lockedOn = selectionLocked ? formatDate((quote as any)?.selectionLockedAt) : "";
+
   // Deposit payment state comes from the server (client/src/lib/payments.ts):
   // paid, bank transfer processing, checkout open, or payable. The page never
   // infers it from the web address, and it shows Pay only while the server
@@ -519,12 +528,29 @@ export default function PublicQuoteView() {
   const depositSettled =
     pay.state === "paid" || pay.state === "processing" || pay.state === "confirming" || pay.returning;
 
+  // Back from the secure checkout with the Back button: the browser restores
+  // this page as it was before leaving, so reload the quote to show the
+  // choice as held.
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) void refetch();
+    };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, [refetch]);
+  // A checkout is open but this copy of the quote predates it (another tab).
+  useEffect(() => {
+    if (pay.state === "checkout_open" && !selectionLocked) void refetch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pay.state]);
+
   // Handle deposit payment button click - open (or resume) the single-use checkout
   const handlePayDeposit = async (method: PaymentMethod = paymentMethod) => {
     if (!quote?.id) return;
-    // Resuming a checkout that is already open: the signature from the first
-    // try is on file, so the pad may be empty after a reload.
-    const resuming = pay.state === "checkout_open";
+    // Resuming a checkout that is already open, or paying for a choice that
+    // is already signed for: the signature from the first try is on file, so
+    // the pad may be empty after a reload.
+    const resuming = pay.state === "checkout_open" || selectionLocked;
     if (!resuming) {
       if (!signatureData) {
         toast({ variant: "destructive", title: "Signature Required", description: "Please provide your signature before making payment." });
@@ -535,9 +561,11 @@ export default function PublicQuoteView() {
         return;
       }
     }
-    await pay.startCheckout(method, {
+    const reply = await pay.startCheckout(method, {
       ...(signatureData && printedName.trim() ? { signatureImage: signatureData, signerName: printedName.trim() } : {}),
     });
+    // Another tab already signed for a different option: show what is held.
+    if (reply?.code === "selection_locked") void refetch();
   };
 
   const handleSubmit = () => {
@@ -625,6 +653,13 @@ export default function PublicQuoteView() {
   const surchargedTotal = effectiveTotal + surchargeFor(paymentMethod, effectiveTotal);
   const payOption = pay.status?.options.find((o) => o.method === paymentMethod);
   const depositDue = payOption ? payOption.amountCents / 100 : Math.max(0.5, (surchargedTotal * depositPercentage) / 100);
+  // What the deposit is before the fee, and the fee on the deposit itself
+  // (not on the whole job): the two rows the customer adds up to "due now".
+  const depositBase = payOption ? payOption.baseCents / 100 : (effectiveTotal * depositPercentage) / 100;
+  const depositFeeFor = (m: PaymentMethod) => {
+    const option = pay.status?.options.find((o) => o.method === m);
+    return option ? option.surchargeCents / 100 : surchargeFor(m, (effectiveTotal * depositPercentage) / 100);
+  };
   const achOffered = !pay.status || pay.status.options.some((o) => o.method === "ach");
 
   if (quoteData.status === "accepted") {
@@ -703,16 +738,29 @@ export default function PublicQuoteView() {
             {/* Option-based quotes: show intro explaining this is a multi-option proposal */}
             {quoteData.quoteMode === "options" ? (
               <>
-                <div>
-                  <h3 className="text-base sm:text-lg font-semibold text-slate-900 mb-2">Your Home Comfort Options</h3>
-                  <p className="text-sm sm:text-base text-slate-600">
-                    This proposal includes multiple HVAC options for you to choose from. 
-                    Each option is a complete package—please tap to select ONE option.
-                  </p>
-                </div>
+                {selectionLocked ? (
+                  <div data-testid="notice-option-locked">
+                    <h3 className="text-base sm:text-lg font-semibold text-slate-900 mb-2">Your choice</h3>
+                    <p className="text-sm sm:text-base text-slate-600">
+                      You chose <strong className="font-semibold text-slate-900">{selectedOption}</strong> and signed
+                      {lockedOn ? ` on ${lockedOn}` : ""}. To change your choice, call us at {OFFICE_PHONE}.
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <h3 className="text-base sm:text-lg font-semibold text-slate-900 mb-2">Your Home Comfort Options</h3>
+                    <p className="text-sm sm:text-base text-slate-600">
+                      This proposal includes multiple HVAC options for you to choose from.
+                      Each option is a complete package—please tap to select ONE option.
+                    </p>
+                  </div>
+                )}
 
                 <div className="space-y-3 sm:space-y-4">
-                  {groupLineItemsByOption(lineItems).map((option) => {
+                  {groupLineItemsByOption(lineItems)
+                    // A held choice shows by itself: the other options can no longer be picked.
+                    .filter((option) => !selectionLocked || option.tag === selectedOption)
+                    .map((option) => {
                     const isSelected = selectedOption === option.tag;
                     const whatsIncluded = getWhatsIncludedForOption(
                       option.tag, 
@@ -721,8 +769,8 @@ export default function PublicQuoteView() {
                     return (
                       <div 
                         key={option.tag} 
-                        onClick={() => setSelectedOption(option.tag)}
-                        className={`border-2 rounded-[4px] overflow-hidden cursor-pointer transition-all ${
+                        onClick={selectionLocked ? undefined : () => setPickedOption(option.tag)}
+                        className={`border-2 rounded-[4px] overflow-hidden transition-all ${selectionLocked ? "" : "cursor-pointer"} ${
                           isSelected
                             ? "border-[#711419] ring-2 ring-[#711419]/20 shadow-md"
                             : "border-slate-300/70 hover:border-slate-400"
@@ -839,7 +887,7 @@ export default function PublicQuoteView() {
                   })}
                 </div>
 
-                {selectedOption ? (
+                {selectionLocked ? null : selectedOption ? (
                   <div className="bg-green-50 border border-green-200 rounded-lg p-4 text-center">
                     <p className="text-green-800 font-medium">
                       You have selected: <strong>{selectedOption}</strong>
@@ -983,9 +1031,29 @@ export default function PublicQuoteView() {
 
         <Card className="overflow-hidden rounded-[4px] border border-slate-300/70 shadow-sm">
           <CardHeader style={{ backgroundColor: BRAND_COLOR }}>
-            <CardTitle className="text-lg text-white">Accept & Sign</CardTitle>
+            <CardTitle className="text-lg text-white">{selectionLocked ? "Signed. One step left" : "Accept & Sign"}</CardTitle>
           </CardHeader>
           <CardContent className="py-6 space-y-6">
+            {selectionLocked ? (
+              // Signed and sent to checkout: nothing to pick or sign again.
+              <div
+                className="flex items-start gap-3 rounded-[4px] border border-slate-300/70 bg-slate-50 p-4"
+                data-testid="notice-selection-locked"
+              >
+                <Lock className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" aria-hidden />
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-900">
+                    {selectedOption ? `You chose ${selectedOption} and signed.` : "You signed this quote."}
+                  </p>
+                  <p className="mt-1 text-sm text-slate-600">
+                    {(quoteData as any).signerName ? `Signed by ${(quoteData as any).signerName}` : "Signed"}
+                    {lockedOn ? ` on ${lockedOn}` : ""}. Your choice is held, so the only step left is the {depositPercentage}% deposit.
+                  </p>
+                  <p className="mt-1 text-sm text-slate-600">Need to change something? Call us at {OFFICE_PHONE}.</p>
+                </div>
+              </div>
+            ) : (
+              <>
             <SignaturePad onSignatureChange={setSignatureData} />
 
             <div className="space-y-2">
@@ -1008,15 +1076,17 @@ export default function PublicQuoteView() {
                 data-testid="checkbox-agree-terms"
               />
               <label htmlFor="terms" className="text-sm text-slate-600 cursor-pointer leading-relaxed">
-                {quoteData.quoteType === "quick" || quoteData.quoteType === "custom_service" 
+                {quoteData.quoteType === "quick" || quoteData.quoteType === "custom_service"
                   ? `By signing this document, I authorize ${BRAND_NAME} to perform the work described in this quote.`
                   : `I have read and agree to the terms and conditions above. By signing this document, I authorize ${BRAND_NAME} to perform the work described in this quote.`
                 }
               </label>
             </div>
+              </>
+            )}
 
             {/* Deposit Payment Section for Install Quotes - REQUIRED before accepting */}
-            {isInstallQuote && agreedToTerms && !depositSettled && (
+            {isInstallQuote && (agreedToTerms || selectionLocked) && !depositSettled && (
               <div className="border-t border-slate-200 pt-4 space-y-4">
                 {pay.state === "off" ? (
                   <div
@@ -1031,6 +1101,8 @@ export default function PublicQuoteView() {
                 ) : (
                 <PaymentStatusPanel
                   pay={pay}
+                  // The top of the page already says a checkout is open.
+                  quietWhenOpen
                   renderPayButtons={({ status, opening, disabled }) => (
                     <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-center">
                       <div className="flex items-center justify-center gap-2 mb-2">
@@ -1049,7 +1121,7 @@ export default function PublicQuoteView() {
                           ...(achOffered ? [{ m: "ach" as PaymentMethod, icon: Landmark, label: "Bank transfer (ACH)" }] : []),
                         ]).map(({ m, icon: Icon, label }) => {
                           const active = paymentMethod === m;
-                          const fee = surchargeFor(m, effectiveTotal);
+                          const fee = depositFeeFor(m);
                           return (
                             <button
                               key={m}
@@ -1071,9 +1143,10 @@ export default function PublicQuoteView() {
                         })}
                       </div>
                       <div className="mb-3 rounded-lg bg-white/70 p-3 text-sm">
-                        <div className="flex justify-between text-slate-600"><span>Selected total</span><span>{formatCurrency(effectiveTotal)}</span></div>
-                        <div className="flex justify-between text-slate-600"><span>Online convenience fee ({surchargeLabel(paymentMethod)})</span><span>+{formatCurrency(surchargeFor(paymentMethod, effectiveTotal))}</span></div>
-                        <div className="mt-1 flex justify-between border-t border-slate-200 pt-1 font-semibold text-slate-800"><span>{depositPercentage}% deposit due now</span><span data-testid="text-deposit-due">{formatCurrency(depositDue)}</span></div>
+                        <div className="flex justify-between gap-3 text-slate-600"><span>Selected total</span><span className="tabular-nums">{formatCurrency(effectiveTotal)}</span></div>
+                        <div className="flex justify-between gap-3 text-slate-600"><span>{depositPercentage}% deposit</span><span className="tabular-nums" data-testid="text-deposit-base">{formatCurrency(depositBase)}</span></div>
+                        <div className="flex justify-between gap-3 text-slate-600"><span>Online convenience fee ({surchargeLabel(paymentMethod)})</span><span className="tabular-nums" data-testid="text-deposit-fee-due">+{formatCurrency(Math.max(0, depositDue - depositBase))}</span></div>
+                        <div className="mt-1 flex justify-between gap-3 border-t border-slate-200 pt-1 font-semibold text-slate-800"><span>Due now</span><span className="tabular-nums" data-testid="text-deposit-due">{formatCurrency(depositDue)}</span></div>
                       </div>
                       <Button
                         onClick={() => handlePayDeposit()}
@@ -1151,9 +1224,24 @@ export default function PublicQuoteView() {
           </CardContent>
         </Card>
 
-        <footer className="text-center mt-8 text-sm text-slate-500">
+        <footer className="text-center mt-8 text-sm text-slate-500" data-testid="quote-footer">
           <p>{BRAND_NAME} • Professional HVAC Service Solutions</p>
-          <p>(706) 826-0644 • quotes@ghvac.work</p>
+          {/* The person who wrote this quote, so a reply reaches them directly. */}
+          {(quoteData as any).contactEmail ? (
+            <p>
+              {(quoteData as any).contactName ? `Questions? Ask ${(quoteData as any).contactName}: ` : "Questions? "}
+              <a
+                href={`mailto:${(quoteData as any).contactEmail}`}
+                className="font-medium text-slate-700 underline underline-offset-2 [overflow-wrap:anywhere]"
+                data-testid="link-quote-contact-email"
+              >
+                {(quoteData as any).contactEmail}
+              </a>{" "}
+              • {OFFICE_PHONE}
+            </p>
+          ) : (
+            <p>{OFFICE_PHONE} • quotes@ghvac.work</p>
+          )}
         </footer>
       </div>
     </div>

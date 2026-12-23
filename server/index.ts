@@ -1292,6 +1292,19 @@ async function runInvoiceStagesMigration() {
       )
     `);
     await db.execute(sql`CREATE INDEX IF NOT EXISTS crm_invoice_stages_invoice_idx ON crm_invoice_stages (invoice_id)`);
+    // The required deposit stage is fixed. Stages made before this column
+    // existed are classified once (only rows still NULL are touched).
+    await db.execute(sql`ALTER TABLE crm_invoice_stages ADD COLUMN IF NOT EXISTS is_deposit BOOLEAN`);
+    await db.execute(sql`
+      UPDATE crm_invoice_stages s
+      SET is_deposit = (
+        s.name LIKE 'Deposit (%'
+        AND s.sort_order = (SELECT MIN(x.sort_order) FROM crm_invoice_stages x WHERE x.invoice_id = s.invoice_id)
+      )
+      WHERE s.is_deposit IS NULL
+    `);
+    // The customer's signed choice on a quote is held from the first checkout.
+    await db.execute(sql`ALTER TABLE crm_quotes ADD COLUMN IF NOT EXISTS selection_locked_at TIMESTAMP`);
   } catch (err) {
     console.error("Invoice stages migration error:", err);
   }
