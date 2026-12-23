@@ -51,6 +51,8 @@ const statusConfig: Record<string, { label: string; className: string }> = {
   viewed: { label: "Pending", className: "bg-amber-100 text-amber-700 border-amber-200" },
   partial: { label: "Partially paid", className: "bg-amber-100 text-amber-700 border-amber-200" },
   processing: { label: "Payment processing", className: "bg-amber-100 text-amber-700 border-amber-200" },
+  stageDue: { label: "Payment due", className: "bg-amber-100 text-amber-700 border-amber-200" },
+  stageUpToDate: { label: "Nothing due now", className: "bg-green-100 text-green-700 border-green-200" },
   draft: { label: "Draft", className: "bg-slate-100 text-slate-700 border-slate-200" },
   void: { label: "Void", className: "bg-red-100 text-red-700 border-red-200" },
 };
@@ -81,15 +83,21 @@ export default function PublicInvoiceView() {
     onSettled: () => void refetch(),
   });
   const payState = pay.state;
+  // A job paid in stages: the schedule is the first thing on the page.
+  const progress = pay.status?.progress || null;
   const statusInfo = invoice
     ? payState === "processing"
       ? statusConfig.processing
       : payState === "paid"
         ? statusConfig.paid
-        : statusConfig[invoice.status] || statusConfig.sent
+        : progress && invoice.status !== "void" && invoice.status !== "draft"
+          ? progress.dueNowCents > 0
+            ? statusConfig.stageDue
+            : statusConfig.stageUpToDate
+          : statusConfig[invoice.status] || statusConfig.sent
     : null;
   // Settled or in flight: say so before anything else on the page.
-  const panelOnTop = payState === "paid" || payState === "processing" || payState === "confirming" || pay.returning;
+  const panelOnTop = payState === "paid" || payState === "processing" || payState === "confirming" || pay.returning || !!progress;
 
   if (isLoading) {
     return (
@@ -289,7 +297,8 @@ export default function PublicInvoiceView() {
                     <span>-{formatCurrency(invoice.amountPaid)}</span>
                   </div>
                   <div className="flex justify-between text-lg font-bold">
-                    <span>Balance Due</span>
+                    {/* A job billed in stages: the rest is not all due yet. */}
+                    <span>{progress ? "Remaining on this job" : "Balance Due"}</span>
                     <span style={{ color: BRAND_COLOR }}>{formatCurrency(invoice.balanceDue)}</span>
                   </div>
                 </>

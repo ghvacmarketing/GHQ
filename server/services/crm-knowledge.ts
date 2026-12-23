@@ -47,7 +47,7 @@ ${ONLINE_PAYMENTS_OFF_NOTICE}${ONLINE_CARDS_ONLY_NOTICE}
 - **Sent**: Invoice has been emailed/texted to customer, awaiting payment
 - **Viewed**: Customer has opened/viewed the invoice but not yet paid
 - **Paid**: Payment has been received and recorded in full
-- **Partial**: Partial payment has been received, balance still due
+- **Partial**: Partial payment has been received, balance still due (normal for a progress invoice between stages)
 - **Void**: Invoice cancelled, no longer valid
 
 ### Auto Pay / Auto Invoice
@@ -265,14 +265,77 @@ Projects follow this simplified flow: New → Equipment Ordered → Equipment Ar
   (currently defaulting to 50%)."
 - On a multi-option quote the deposit is calculated from the option the
   customer selected (plus shared items), never the sum of all options.
-- The remaining balance is billed by invoice afterwards; invoices always
-  collect the FULL balance due — there is no deposit splitting on invoices.
+- PROPOSAL (Proposal Builder) quotes: accepting the quote creates ONE
+  invoice for the whole job with a payment schedule, plus a project (see
+  "Progress invoices" below). The deposit is that invoice's first stage;
+  there is NO separate deposit invoice for these.
+- CUSTOM INSTALL and CUSTOM SERVICE quotes keep the older flow: the deposit
+  makes its own paid deposit invoice (DEP-...), and the remaining balance
+  is billed on a second invoice afterwards, which collects its FULL
+  balance due.
+- An ordinary invoice (anything that is not a progress invoice) always
+  collects its full balance due online; it has no stages.
 - A quote accepted verbally or in person takes no deposit through the
   system — deposits belong to the online Stripe flow.
 - E-signature documents are their own thing: each e-sign document can
   request its own deposit — a percent of the total OR an exact dollar
   amount — chosen when the document is built. Independent of the quote
   deposit setting.
+
+### Progress invoices: one invoice per job, paid in stages (Proposal Builder quotes)
+- WHEN IT IS CREATED: the moment a Proposal Builder quote is accepted, by
+  ANY route (customer signs and pays the deposit online, the office clicks
+  Accept, or the customer signs in person), GHQ creates:
+  1. A PROJECT for the job (type Install, status "Equipment ordered"). If
+     the quote already belongs to a project, or an Install Planner block
+     for the quote already has one, that project is reused, never doubled.
+  2. ONE INVOICE for the full job price, linked to the project and the
+     quote. It shows on the project's Invoices tab. The quote page's button
+     reads "Open Invoice" instead of "Create Invoice".
+- THE PAYMENT SCHEDULE: open the invoice in the CRM; the "Payment schedule"
+  card is at the top. It starts with two stages: "Deposit (X%)" (X = the
+  company deposit setting, due right away) and "Remaining balance" (not
+  due). There is no built-in schedule beyond that; the office plans the
+  rest per job.
+  - "Add stage": name it and enter EITHER a dollar amount OR a percent of
+    the job price (typing one fills in the other). The new stage comes out
+    of the last stage, so the stages always add up to the job price.
+  - The pencil renames a stage or changes its amount; the trash removes it
+    (its amount goes back to the last stage). The LAST stage is always
+    "whatever is left": it can be renamed but its amount cannot be typed.
+    A PAID stage cannot be changed or removed.
+- REQUESTING A STAGE (done by hand, by the office): click "Request
+  payment" on the stage and confirm. That makes it "Due now" on the
+  customer's invoice page, then the Send Invoice window opens so the
+  office can email or text it. NOTHING is sent automatically, and stages
+  do NOT become due on their own when the project moves. "Undo request"
+  takes it back. Stages are collected in order: requesting a later stage
+  also makes every earlier unpaid stage due.
+- WHAT THE CUSTOMER SEES AND PAYS: the invoice page (/i/...) shows a
+  progress bar ("$X paid of the $Y job price") and every stage marked
+  Paid, Due now, or Not due yet. The Pay button charges ONLY what is due
+  now, never the whole balance. If nothing has been requested the page
+  says "Nothing is due right now" and has no Pay button. After a stage is
+  paid it says "Payment received. Thank you!" with the receipt. On the
+  QUOTE page, before signing, the customer sees only the required deposit,
+  not the full schedule.
+- CHECKS AND CASH: "Record Payment" on a progress invoice asks for the
+  AMOUNT RECEIVED (it pre-fills what is due now). Money fills the stages
+  in order whatever way it was paid, so a deposit check marks the deposit
+  stage paid. An amount larger than what the job still owes is refused.
+- CARD FEE: the 3% card fee is charged on the stage being paid and added
+  to the invoice as its own line. The schedule and the "% paid" are based
+  on the job price only, never the fee.
+- EMAILS AND TEXTS: Send Invoice on a progress invoice shows "Due now"
+  (the requested amount) and "Remaining on this job", not the whole
+  balance as due.
+- ALL the double-payment safeguards below apply to every stage: one open
+  checkout per invoice, single-use checkouts, and automatic refund of a
+  payment that turns out not to be owed.
+- QuickBooks receives ONE invoice for the job; each payment posts against it.
+- Only Proposal Builder quotes do this. Quotes accepted BEFORE this
+  feature that already had a paid deposit invoice stay on the old
+  two-invoice flow.
 
 ### One payment only: the double-payment safeguards (HOW IT ACTUALLY WORKS)
 - Every online payment (invoice, quote deposit, e-sign deposit) goes through
@@ -972,6 +1035,9 @@ One-time INSTALLATION PROTECTION BUNDLES (fixed-price add-ons sold with installs
 - ❌ No "Settings → Online Booking" page
 - ❌ No auto-assignment, round-robin, or auto-dispatch of work orders (Settings → Dispatch Board only sets the grid increment and who appears on the board)
 - ❌ No "Settings → Widgets" page
+- ❌ No automatic stage billing: stages on a progress invoice become due only when the office clicks "Request payment"; nothing is requested or sent on a schedule or when a project changes status
+- ❌ No default payment schedule template per job type (every progress invoice starts as Deposit + Remaining balance and the office adds stages by hand)
+- ❌ No payment schedule on Custom Install / Custom Service / quick quotes or on ordinary invoices (progress invoices are for Proposal Builder quotes only)
 - ❌ No "Public booking URL" field or "booking link" field anywhere in Settings
 - ❌ The booking link requires no configuration — it is always {domain}/book
 

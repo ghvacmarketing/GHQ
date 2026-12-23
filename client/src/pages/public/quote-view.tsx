@@ -387,8 +387,15 @@ function QuoteAlreadyAccepted({ quote, lineItems }: { quote: CrmQuote; lineItems
                   <p>Payment Date: {formatDate(quote.depositPaidAt)}</p>
                   {remainingBalance > 0 && (
                     <p className="pt-2 border-t border-green-200 mt-2">
-                      Remaining Balance Due: <strong>{formatCurrency(remainingBalance)}</strong>
-                      <span className="text-xs block text-green-600">(Due upon completion of work)</span>
+                      {/* Proposal Builder jobs are billed in stages on one invoice: the
+                          rest is asked for by the office as the job moves along. */}
+                      {(quote.quoteType || "").toLowerCase() === "proposal" ? "Remaining Balance" : "Remaining Balance Due"}:{" "}
+                      <strong>{formatCurrency(remainingBalance)}</strong>
+                      <span className="text-xs block text-green-600">
+                        {(quote.quoteType || "").toLowerCase() === "proposal"
+                          ? "(Not due yet. We'll let you know when the next payment is due.)"
+                          : "(Due upon completion of work)"}
+                      </span>
                     </p>
                   )}
                 </div>

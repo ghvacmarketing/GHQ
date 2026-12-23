@@ -43,6 +43,9 @@ export interface NoticeContext {
   crmEntityType: "invoice" | "quote" | "signature_document";
   crmEntityId: string;
   crmUrl: string;
+  /** A job billed in stages with more still to come after this payment:
+   *  one plain sentence for the receipt, or null. */
+  moreToCome?: string | null;
 }
 
 const esc = (s: string) =>
@@ -206,6 +209,7 @@ function customerCopy(a: PaymentAttempt, event: CustomerEvent, ctx: NoticeContex
         body: [
           `We received your payment of ${amount} for ${ctx.label}.`,
           "You're all set. Nothing else is due for this payment, and you do not need to pay again.",
+          ...(ctx.moreToCome ? [ctx.moreToCome] : []),
         ],
         rows,
       };

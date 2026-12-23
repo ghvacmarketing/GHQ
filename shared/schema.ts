@@ -1722,6 +1722,9 @@ export const crmInvoices = pgTable("crm_invoices", {
   // Deposit invoice tracking
   isDepositInvoice: boolean("is_deposit_invoice").default(false),
   quoteId: varchar("quote_id"),
+  // Progress billing: ONE invoice for an accepted Proposal Builder quote,
+  // collected in stages (crm_invoice_stages) instead of one lump sum.
+  progressBilling: boolean("progress_billing").default(false),
   // Whether this invoice appears in the customer portal
   portalVisible: boolean("portal_visible").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow(),
@@ -2427,6 +2430,34 @@ export const paymentAttempts = pgTable("payment_attempts", {
 
 export type PaymentAttempt = typeof paymentAttempts.$inferSelect;
 export type InsertPaymentAttempt = typeof paymentAttempts.$inferInsert;
+
+// =============================================
+// PROGRESS INVOICE STAGES (payment schedule on one invoice)
+// =============================================
+// The planned slices of a progress invoice, in order. A stage holds only its
+// name, its amount and whether the office has asked for it yet. Whether a
+// stage is PAID is never stored: it is worked out from the invoice's balance
+// (shared/payment-status.ts buildPayProgress), so a check, cash or an online
+// payment all move the schedule the same way and it can never disagree with
+// the money. The stage amounts always add up to the job price (card fees are
+// separate lines and are never part of a stage).
+export const crmInvoiceStages = pgTable("crm_invoice_stages", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  invoiceId: varchar("invoice_id").notNull().references(() => crmInvoices.id, { onDelete: "cascade" }),
+  sortOrder: integer("sort_order").notNull().default(0),
+  name: text("name").notNull(),
+  amountCents: integer("amount_cents").notNull(),
+  // Set when the office asks the customer for this stage ("due now").
+  requestedAt: timestamp("requested_at"),
+  requestedById: varchar("requested_by_id"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => ({
+  invoiceIdx: index("crm_invoice_stages_invoice_idx").on(table.invoiceId),
+}));
+
+export type CrmInvoiceStage = typeof crmInvoiceStages.$inferSelect;
+export type InsertCrmInvoiceStage = typeof crmInvoiceStages.$inferInsert;
 
 // =============================================
 // NEW ACCOUNT + SITE + CONTACT MODEL

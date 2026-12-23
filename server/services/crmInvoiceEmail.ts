@@ -131,6 +131,27 @@ export async function pickGmailSender(preferredUserId?: string, preferredEmail?:
   return [...connected].sort((a, b) => rank(a.role) - rank(b.role))[0];
 }
 
+/** A job billed in stages: only what the office has asked for is due. */
+export interface StageDue {
+  dueNowCents: number;
+  dueLabel: string | null;
+  remainingCents: number;
+}
+
+export async function stageDueFor(invoice: CrmInvoice): Promise<StageDue | null> {
+  if (!(invoice as any).progressBilling) return null;
+  try {
+    const { getInvoiceProgress } = await import("../payments/progress");
+    const progress = await getInvoiceProgress(invoice);
+    return progress
+      ? { dueNowCents: progress.dueNowCents, dueLabel: progress.dueLabel, remainingCents: progress.remainingCents }
+      : null;
+  } catch (err) {
+    console.error("[CRM Invoice Email] Could not read the payment schedule:", err);
+    return null;
+  }
+}
+
 export async function sendCrmInvoiceEmail(
   invoice: CrmInvoice,
   lineItems: CrmInvoiceLineItem[],
@@ -180,8 +201,10 @@ export async function sendCrmInvoiceEmail(
   const introTemplate = await getEmailTemplate("email_template_invoice_intro", EMAIL_TEMPLATE_DEFAULTS.intro);
   const signatureTemplate = await getEmailTemplate("email_template_invoice_signature", EMAIL_TEMPLATE_DEFAULTS.signature);
   
-  // Calculate balance due for placeholder replacement
-  const balanceDue = parseFloat(invoice.balanceDue || invoice.total || "0");
+  // Calculate balance due for placeholder replacement. On a job billed in
+  // stages "what you owe" is what has been requested, not the whole job.
+  const stageDue = await stageDueFor(invoice);
+  const balanceDue = stageDue ? stageDue.dueNowCents / 100 : parseFloat(invoice.balanceDue || invoice.total || "0");
   const dueDateFormatted = invoice.dueDate ? formatDate(invoice.dueDate) : "";
   
   // Prepare placeholder data
@@ -198,8 +221,8 @@ export async function sendCrmInvoiceEmail(
   const introText = replacePlaceholders(introTemplate, placeholderData);
   const signatureText = replacePlaceholders(signatureTemplate, placeholderData);
   
-  const html = buildHtmlBody(invoice, lineItems, customerName, personalMessage, sentBy, paymentLinkUrl, introText, signatureText);
-  const text = buildTextBody(invoice, lineItems, customerName, personalMessage, sentBy, paymentLinkUrl, introText, signatureText);
+  const html = buildHtmlBody(invoice, lineItems, customerName, personalMessage, sentBy, paymentLinkUrl, introText, signatureText, stageDue);
+  const text = buildTextBody(invoice, lineItems, customerName, personalMessage, sentBy, paymentLinkUrl, introText, signatureText, stageDue);
 
   try {
     const { gmailThreadId } = await sendViaGmail(sender, {
@@ -230,7 +253,8 @@ export async function sendCrmInvoiceEmail(
   }
 }
 
-function buildTextBody(
+// Exported so the body can be rendered without sending (previews, checks).
+export function buildTextBody(
   invoice: CrmInvoice,
   lineItems: CrmInvoiceLineItem[],
   customerName: string,
@@ -238,7 +262,8 @@ function buildTextBody(
   sentBy?: string,
   paymentLinkUrl?: string | null,
   introText?: string,
-  signatureText?: string
+  signatureText?: string,
+  stageDue?: StageDue | null
 ): string {
   const lines: string[] = [];
   lines.push(`${brandDefaults.name} - Invoice ${invoice.invoiceNumber}`);
@@ -285,7 +310,14 @@ function buildTextBody(
   }
   
   const balanceDue = parseFloat(invoice.balanceDue || invoice.total || "0");
-  if (balanceDue > 0) {
+  if (stageDue && balanceDue > 0) {
+    lines.push(`REMAINING ON THIS JOB: ${asCurrency(balanceDue)}`);
+    lines.push(
+      stageDue.dueNowCents > 0
+        ? `DUE NOW${stageDue.dueLabel ? ` (${stageDue.dueLabel})` : ""}: ${asCurrency(stageDue.dueNowCents / 100)}`
+        : "NOTHING IS DUE RIGHT NOW. We'll let you know when the next payment is due."
+    );
+  } else if (balanceDue > 0) {
     lines.push(`BALANCE DUE: ${asCurrency(balanceDue)}`);
   } else {
     lines.push("PAID IN FULL");
@@ -293,7 +325,9 @@ function buildTextBody(
   lines.push("");
 
   if (paymentLinkUrl) {
-    lines.push(`${ONLINE_PAYMENTS_ENABLED ? "PAY ONLINE" : "VIEW INVOICE"}: ${paymentLinkUrl}`);
+    // Nothing requested on a job billed in stages: the link is to look, not to pay.
+    const nothingDueYet = !!stageDue && stageDue.dueNowCents <= 0;
+    lines.push(`${ONLINE_PAYMENTS_ENABLED && !nothingDueYet ? "PAY ONLINE" : "VIEW INVOICE"}: ${paymentLinkUrl}`);
     lines.push("");
   }
 
@@ -312,7 +346,8 @@ function buildTextBody(
   return lines.join("\n");
 }
 
-function buildHtmlBody(
+// Exported so the body can be rendered without sending (previews, checks).
+export function buildHtmlBody(
   invoice: CrmInvoice,
   lineItems: CrmInvoiceLineItem[],
   customerName: string,
@@ -320,7 +355,8 @@ function buildHtmlBody(
   sentBy?: string,
   paymentLinkUrl?: string | null,
   introText?: string,
-  signatureText?: string
+  signatureText?: string,
+  stageDue?: StageDue | null
 ): string {
   const brandName = brandDefaults.name;
   const brandColor = brandDefaults.color;
@@ -359,6 +395,9 @@ function buildHtmlBody(
 
   const amountPaid = parseFloat(invoice.amountPaid || "0");
   const balanceDue = parseFloat(invoice.balanceDue || invoice.total || "0");
+  // A job billed in stages shows what is due now, not the whole balance.
+  const staged = !!stageDue && balanceDue > 0;
+  const dueNow = stageDue ? stageDue.dueNowCents / 100 : 0;
 
   const headCss = `
     :root { color-scheme: light only; }
@@ -464,6 +503,19 @@ function buildHtmlBody(
                   <td style="padding:8px 14px;color:#22c55e;font-family:Arial,sans-serif;">Amount Paid</td>
                   <td style="padding:8px 14px;text-align:right;color:#22c55e;font-family:Arial,sans-serif;">-${esc(asCurrency(amountPaid))}</td>
                 </tr>` : ""}
+                ${staged ? `
+                <tr style="border-top:2px solid #e5e7eb;">
+                  <td style="padding:10px 14px;color:#374151;font-family:Arial,sans-serif;">Remaining on this job</td>
+                  <td style="padding:10px 14px;text-align:right;color:#374151;font-weight:700;font-family:Arial,sans-serif;">${esc(asCurrency(balanceDue))}</td>
+                </tr>
+                <tr>
+                  <td style="padding:14px;font-weight:900;font-size:16px;color:${dueNow > 0 ? '#dc2626' : '#374151'};font-family:Arial,sans-serif;">
+                    ${dueNow > 0 ? `Due now${stageDue?.dueLabel ? `<div style="font-weight:400;font-size:13px;color:#6b7280;margin-top:2px;">${esc(stageDue.dueLabel)}</div>` : ""}` : "Due now"}
+                  </td>
+                  <td style="padding:14px;text-align:right;font-weight:900;font-size:${dueNow > 0 ? "20px" : "15px"};color:${dueNow > 0 ? '#dc2626' : '#374151'};font-family:Arial,sans-serif;">
+                    ${dueNow > 0 ? esc(asCurrency(dueNow)) : "Nothing right now"}
+                  </td>
+                </tr>` : `
                 <tr style="border-top:2px solid #e5e7eb;">
                   <td style="padding:14px;font-weight:900;font-size:16px;color:${balanceDue > 0 ? '#dc2626' : '#22c55e'};font-family:Arial,sans-serif;">
                     ${balanceDue > 0 ? 'Balance Due' : 'Status'}
@@ -471,16 +523,16 @@ function buildHtmlBody(
                   <td style="padding:14px;text-align:right;font-weight:900;font-size:20px;color:${balanceDue > 0 ? '#dc2626' : '#22c55e'};font-family:Arial,sans-serif;">
                     ${balanceDue > 0 ? esc(asCurrency(balanceDue)) : 'PAID IN FULL'}
                   </td>
-                </tr>
+                </tr>`}
               </table>
             </td>
           </tr>
 
           <!-- Pay Now Button (if balance due and payment link available) -->
-          ${paymentLinkUrl && balanceDue > 0 ? `
+          ${paymentLinkUrl && balanceDue > 0 && (!staged || dueNow > 0) ? `
           <tr>
             <td class="px-24" style="padding:0 20px 16px 20px;text-align:center;">
-              <a href="${esc(paymentLinkUrl)}" style="display:inline-block;background:#22c55e;color:#ffffff;padding:18px 48px;border-radius:10px;text-decoration:none;font-weight:800;font-size:18px;box-shadow:0 4px 14px rgba(34,197,94,0.3);">${ONLINE_PAYMENTS_ENABLED ? "Pay Now" : "View Invoice"} - ${esc(asCurrency(balanceDue))}</a>
+              <a href="${esc(paymentLinkUrl)}" style="display:inline-block;background:#22c55e;color:#ffffff;padding:18px 48px;border-radius:10px;text-decoration:none;font-weight:800;font-size:18px;box-shadow:0 4px 14px rgba(34,197,94,0.3);">${ONLINE_PAYMENTS_ENABLED ? "Pay Now" : "View Invoice"} - ${esc(asCurrency(staged ? dueNow : balanceDue))}</a>
               ${ONLINE_PAYMENTS_ENABLED
                 ? `<p style="margin:12px 0 0 0;font-size:13px;color:#6b7280;">Secure payment powered by Stripe</p>`
                 : `<p style="margin:12px 0 0 0;font-size:13px;color:#6b7280;">Online payments are temporarily unavailable. Please call us to arrange payment.</p>`}

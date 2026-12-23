@@ -81,6 +81,82 @@ export interface PayOption {
   surchargeCents: number;
 }
 
+/** One slice of a progress invoice's payment schedule. */
+export interface PayStageView {
+  id: string;
+  name: string;
+  amountCents: number;
+  /** Share of the job price, to one decimal (50, 33.3, ...). */
+  percent: number;
+  /** How much of this stage the payments so far have covered. */
+  paidCents: number;
+  /** paid = fully covered; due = the office asked for it; upcoming = not yet. */
+  state: "paid" | "due" | "upcoming";
+  requestedAt: string | null;
+}
+
+/** Where a progress invoice stands. Fees are never part of these numbers. */
+export interface PayProgress {
+  jobTotalCents: number;
+  paidCents: number;
+  remainingCents: number;
+  /** What the customer is being asked for right now (0 = nothing is due). */
+  dueNowCents: number;
+  /** Names of the stages that make up dueNowCents, e.g. "Equipment delivered". */
+  dueLabel: string | null;
+  stages: PayStageView[];
+}
+
+/**
+ * Work out a schedule from its stages and the invoice's balance. Payments
+ * fill the stages in order, whatever way they were made, so a stage is paid
+ * exactly when the money received reaches it.
+ */
+export function buildPayProgress(
+  stages: Array<{ id: string; name: string; amountCents: number; requestedAt: Date | string | null }>,
+  balanceCents: number,
+): PayProgress {
+  const jobTotalCents = stages.reduce((sum, s) => sum + Math.max(0, s.amountCents), 0);
+  const paidCents = Math.min(jobTotalCents, Math.max(0, jobTotalCents - Math.max(0, balanceCents)));
+  let running = 0;
+  let dueThroughCents = 0;
+  const dueNames: string[] = [];
+  // Stages are collected in order: asking for one asks for every unpaid
+  // stage before it, so what is shown as due always matches what is charged.
+  let lastRequested = -1;
+  stages.forEach((s, i) => {
+    if (s.requestedAt) lastRequested = i;
+  });
+  const views: PayStageView[] = stages.map((s, i) => {
+    const amount = Math.max(0, s.amountCents);
+    const start = running;
+    running += amount;
+    const stagePaid = Math.min(amount, Math.max(0, paidCents - start));
+    const fullyPaid = stagePaid >= amount;
+    const requested = i <= lastRequested;
+    if (requested) dueThroughCents = running;
+    if (requested && !fullyPaid) dueNames.push(s.name);
+    return {
+      id: s.id,
+      name: s.name,
+      amountCents: amount,
+      percent: jobTotalCents > 0 ? Math.round((amount / jobTotalCents) * 1000) / 10 : 0,
+      paidCents: stagePaid,
+      state: fullyPaid ? "paid" : requested ? "due" : "upcoming",
+      requestedAt: s.requestedAt ? new Date(s.requestedAt).toISOString() : null,
+    };
+  });
+  const dueNowCents = Math.max(0, dueThroughCents - paidCents);
+  return {
+    jobTotalCents,
+    paidCents,
+    remainingCents: jobTotalCents - paidCents,
+    dueNowCents,
+    dueLabel: dueNowCents > 0 && dueNames.length ? dueNames.join(" + ") : null,
+    stages: views,
+  };
+}
+
 export interface PayStatus {
   kind: PayKind;
   state: PayState;
@@ -103,6 +179,11 @@ export interface PayStatus {
   paidVia: "online" | "office" | null;
   paidAt: string | null;
   officePhone: string;
+  /** Progress invoices only: the payment schedule and where it stands. */
+  progress?: PayProgress | null;
+  /** Progress invoices only: the most recent online payment that counted,
+   *  so the page can confirm it while later stages are still to come. */
+  lastPayment?: PayAttemptView | null;
 }
 
 /** Reply to "start a checkout". `url` is present only when one was issued or

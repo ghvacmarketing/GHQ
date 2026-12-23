@@ -36,6 +36,8 @@ import {
   signatureDocuments,
   signatureRecipients,
   LIVE_PAYMENT_ATTEMPT_STATUSES,
+  type CrmInvoice,
+  type CrmQuote,
   type PaymentAttempt,
   type PaymentAttemptMeta,
   type PaymentAttemptStatus,
@@ -50,13 +52,23 @@ import {
   PAYMENTS_SANDBOX,
 } from "@shared/online-payments";
 import {
+  centsToMoney,
   confirmationCode,
   type PayAttemptView,
   type PayCheckoutReply,
   type PayOption,
+  type PayProgress,
   type PayStaffView,
   type PayStatus,
 } from "@shared/payment-status";
+import {
+  createProgressInvoice,
+  findProgressInvoiceForQuote,
+  getInvoiceProgress,
+  invoiceBalanceCents,
+  isProgressQuote,
+  syncQuoteDepositFromInvoice,
+} from "./progress";
 import { alertOffice, sendCustomerNotice, type NoticeContext } from "./notices";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -150,6 +162,8 @@ export interface ChargePlan {
   /** Customer-facing reason nothing can be paid online here, or null. */
   unavailable: string | null;
   amountDueCents: number;
+  /** Progress invoices only: the payment schedule and where it stands. */
+  progress?: PayProgress | null;
   options: PayOption[];
   legacyPaymentLinkId: string | null;
   contactEmail: string | null;
@@ -197,12 +211,21 @@ async function planInvoice(invoiceId: string): Promise<ChargePlan> {
   const [invoice] = await db.select().from(crmInvoices).where(eq(crmInvoices.id, invoiceId));
   if (!invoice) return missingPlan("invoice", invoiceId);
 
-  const balanceCents = toCents(invoice.balanceDue?.toString() || invoice.total?.toString() || "0");
   const paid = invoice.status === "paid";
+  // A progress invoice is collected in stages: only what the office has
+  // asked for so far is payable online, never the whole balance.
+  const progress = await getInvoiceProgress(invoice);
+  const balanceCents = progress
+    ? progress.dueNowCents
+    : toCents(invoice.balanceDue?.toString() || invoice.total?.toString() || "0");
   let unavailable: string | null = null;
   if (invoice.status === "void") unavailable = "This invoice has been voided.";
   else if (invoice.status === "draft") unavailable = "This invoice isn't finalized yet.";
-  else if (!paid && balanceCents <= 0) unavailable = "Nothing is due on this invoice.";
+  else if (!paid && balanceCents <= 0) {
+    unavailable = progress
+      ? "No payment is due right now. We'll let you know when the next payment is due."
+      : "Nothing is due on this invoice.";
+  }
   else if (!paid && balanceCents < MIN_CHARGE_CENTS)
     unavailable = `The balance is below the online payment minimum. Please call us at ${OFFICE_PHONE}.`;
 
@@ -218,7 +241,8 @@ async function planInvoice(invoiceId: string): Promise<ChargePlan> {
     contactName = customer?.name || null;
   }
 
-  const label = `Invoice #${invoice.invoiceNumber}`;
+  const invoiceLabel = `Invoice #${invoice.invoiceNumber}`;
+  const label = (progress?.dueLabel ? `${invoiceLabel} - ${progress.dueLabel}` : invoiceLabel).slice(0, 200);
   const amountsFor = (method: PaymentMethod) => {
     const surchargeCents = Math.round(surchargeFor(method, balanceCents / 100) * 100);
     return { baseCents: balanceCents, surchargeCents, amountCents: balanceCents + surchargeCents };
@@ -233,6 +257,7 @@ async function planInvoice(invoiceId: string): Promise<ChargePlan> {
     paidAt: invoice.paidAt || null,
     unavailable,
     amountDueCents: paid ? 0 : Math.max(0, balanceCents),
+    progress,
     options: paid || unavailable ? [] : enabledMethods().map((method) => ({ method, ...amountsFor(method) })),
     legacyPaymentLinkId: invoice.stripePaymentLinkId || null,
     contactEmail,
@@ -497,6 +522,8 @@ export function buildStatus(plan: ChargePlan, attempts: PaymentAttempt[]): PaySt
     officePhone: OFFICE_PHONE,
     lastFailure: null as PayAttemptView | null,
     refund: null as PayAttemptView | null,
+    progress: null as PayProgress | null,
+    lastPayment: null as PayAttemptView | null,
     paidVia: null as PayStatus["paidVia"],
     paidAt: null as string | null,
     message: null as string | null,
@@ -504,6 +531,10 @@ export function buildStatus(plan: ChargePlan, attempts: PaymentAttempt[]): PaySt
     attempt: null as PayAttemptView | null,
   };
   base.refund = returned ? attemptView(returned) : null;
+  if (plan.progress) {
+    base.progress = plan.progress;
+    base.lastPayment = paidBy ? attemptView(paidBy) : null;
+  }
 
   if (plan.paid) {
     return {
@@ -544,12 +575,34 @@ export function buildStatus(plan: ChargePlan, attempts: PaymentAttempt[]): PaySt
   };
 }
 
+/**
+ * A Proposal Builder quote that already has its invoice collects its deposit
+ * THROUGH that invoice (the deposit is the invoice's first stage). Every
+ * quote-side surface is pointed at the invoice, so there is one payable
+ * target and the one-live-checkout rule covers both pages. Once the deposit
+ * is in, the quote answers for itself again ("deposit paid").
+ */
+async function resolveTarget(
+  kind: PaymentTargetType,
+  targetId: string,
+): Promise<{ kind: PaymentTargetType; targetId: string }> {
+  if (kind !== "quote_deposit") return { kind, targetId };
+  const [quote] = await db
+    .select({ id: crmQuotes.id, quoteType: crmQuotes.quoteType, depositPaidAt: crmQuotes.depositPaidAt })
+    .from(crmQuotes)
+    .where(eq(crmQuotes.id, targetId));
+  if (!quote || !isProgressQuote(quote) || quote.depositPaidAt) return { kind, targetId };
+  const invoice = await findProgressInvoiceForQuote(quote.id);
+  return invoice ? { kind: "invoice", targetId: invoice.id } : { kind, targetId };
+}
+
 /** Status from GHQ's own records (no processor call). */
 export async function getPayStatus(
   kind: PaymentTargetType,
   targetId: string,
   opts: { selectedOption?: string | null } = {},
 ): Promise<PayStatus> {
+  ({ kind, targetId } = await resolveTarget(kind, targetId));
   const plan = await planCharge(kind, targetId, opts);
   return buildStatus(plan, plan.found ? await listAttempts(kind, targetId) : []);
 }
@@ -559,6 +612,7 @@ export async function getStaffView(
   targetId: string,
   baseUrl: string,
 ): Promise<PayStaffView> {
+  ({ kind, targetId } = await resolveTarget(kind, targetId));
   const plan = await planCharge(kind, targetId);
   const attempts = plan.found ? await listAttempts(kind, targetId) : [];
   return {
@@ -792,6 +846,114 @@ function duplicatePatch(a: PaymentAttempt, appliedCents: number, reason: string,
 }
 
 /**
+ * Apply a confirmed online payment to an invoice row the caller has locked.
+ * Only what is owed counts: for an ordinary invoice that is its balance, for
+ * a progress invoice it is what the office has asked for so far. Anything
+ * beyond that goes back to the customer with its share of the fee.
+ */
+async function applyToInvoiceRow(tx: Tx, a: PaymentAttempt, invoice: CrmInvoice, now: Date): Promise<ApplyPatch> {
+  const clean: ApplyPatch = { appliedAt: now, appliedCents: a.baseCents, duplicate: false, duplicateReason: null, refundDueCents: 0 };
+  if (invoice.status === "void") return duplicatePatch(a, 0, "voided", a.amountCents);
+
+  const balanceCents = invoiceBalanceCents(invoice);
+  if (balanceCents <= 0) return duplicatePatch(a, 0, "already_paid", a.amountCents);
+  const progress = await getInvoiceProgress(invoice, tx);
+  const owedCents = progress ? Math.min(balanceCents, progress.dueNowCents) : balanceCents;
+  // A stage that was paid another way, or whose request the office took
+  // back, while this payment was in flight: none of it is owed right now.
+  if (owedCents <= 0) return duplicatePatch(a, 0, "not_due", a.amountCents);
+
+  // Normally the whole payment is owed. If part of it was paid another way
+  // while this one was in flight, apply what is owed and send the rest (with
+  // its share of the fee) back.
+  const appliedCents = Math.min(a.baseCents, owedCents);
+  const excessCents = a.baseCents - appliedCents;
+  const feeKeptCents = excessCents > 0 ? Math.round((a.surchargeCents * appliedCents) / a.baseCents) : a.surchargeCents;
+  const feeReturnedCents = a.surchargeCents - feeKeptCents;
+
+  if (feeKeptCents > 0) {
+    await tx.insert(crmInvoiceLineItems).values({
+      invoiceId: invoice.id,
+      description: a.method === "ach" ? "Bank transfer convenience fee" : "Card payment convenience fee (3%)",
+      lineType: "part",
+      quantity: "1",
+      unitPrice: dollars(feeKeptCents),
+      lineTotal: dollars(feeKeptCents),
+      sortOrder: 999,
+    });
+  }
+  const newBalanceCents = balanceCents - appliedCents;
+  const fullyPaid = newBalanceCents <= 0;
+  await tx
+    .update(crmInvoices)
+    .set({
+      status: fullyPaid ? "paid" : "partial",
+      ...(feeKeptCents > 0
+        ? {
+            subtotal: dollars(toCents(invoice.subtotal) + feeKeptCents),
+            total: dollars(toCents(invoice.total) + feeKeptCents),
+          }
+        : {}),
+      amountPaid: dollars(toCents(invoice.amountPaid) + appliedCents + feeKeptCents),
+      balanceDue: dollars(Math.max(0, newBalanceCents)),
+      paidAt: fullyPaid ? now : invoice.paidAt,
+      paymentMethod: a.method === "ach" ? "bank_transfer" : "credit_card",
+      paymentReference: a.providerPaymentIntentId || confirmationCode(a.id),
+      updatedAt: now,
+    })
+    .where(eq(crmInvoices.id, invoice.id));
+  await tx.insert(crmPayments).values({
+    invoiceId: invoice.id,
+    provider: "stripe",
+    amount: dollars(appliedCents + feeKeptCents),
+    status: "completed",
+    providerPaymentId: a.providerPaymentIntentId,
+    notes: `Online ${a.method === "ach" ? "bank transfer" : "card payment"} ${confirmationCode(a.id)}`,
+  });
+
+  if (excessCents > 0) return duplicatePatch(a, appliedCents, "overpaid", excessCents + feeReturnedCents);
+  return { ...clean, appliedCents };
+}
+
+/**
+ * A deposit paid from the quote page of a Proposal Builder quote. It is the
+ * first stage of the job's ONE invoice: the invoice (and the project) is
+ * created here if the quote wasn't accepted before, and the payment goes on
+ * it like any other stage payment. No separate deposit invoice.
+ */
+async function applyDepositToProgressInvoice(tx: Tx, a: PaymentAttempt, quote: CrmQuote, now: Date): Promise<ApplyPatch> {
+  const selectedOption = a.meta?.selectedOption || null;
+  let invoice = await findProgressInvoiceForQuote(quote.id, tx, true);
+  if (!invoice) {
+    invoice = await createProgressInvoice(tx, quote, {
+      selectedOption,
+      depositBaseCents: a.baseCents,
+      depositPct: a.meta?.depositPercentage || (await getDepositPercentage()),
+      now,
+    });
+  }
+  const patch = await applyToInvoiceRow(tx, a, invoice, now);
+  const appliedCents = patch.appliedCents || 0;
+  if (appliedCents > 0) {
+    // Signature was captured before payment; the deposit is what accepts it.
+    const shouldAutoAccept = !!quote.signatureImage && !!quote.signerName && quote.status !== "accepted";
+    await tx
+      .update(crmQuotes)
+      .set({
+        depositAmount: dollars(appliedCents),
+        depositPaidAt: now,
+        depositInvoiceId: invoice.id,
+        stripePaymentIntentId: a.providerPaymentIntentId,
+        selectedOption: selectedOption || quote.selectedOption,
+        ...(shouldAutoAccept ? { status: "accepted" as const, signedAt: now, acceptedAt: now } : {}),
+        updatedAt: now,
+      })
+      .where(eq(crmQuotes.id, quote.id));
+  }
+  return patch;
+}
+
+/**
  * Put a confirmed payment on the books. Runs inside syncAttempt's
  * transaction with the attempt row locked; locks the target row too, so two
  * payments for the same thing are always judged one after the other.
@@ -808,67 +970,16 @@ async function applyToTarget(tx: Tx, a: PaymentAttempt): Promise<ApplyPatch> {
   if (a.targetType === "invoice") {
     const [invoice] = await tx.select().from(crmInvoices).where(eq(crmInvoices.id, a.targetId)).for("update");
     if (!invoice) return duplicatePatch(a, 0, "target_missing", a.amountCents);
-    if (invoice.status === "void") return duplicatePatch(a, 0, "voided", a.amountCents);
-
-    const balanceCents = invoice.status === "paid" ? 0 : Math.max(0, toCents(invoice.balanceDue?.toString() || invoice.total?.toString() || "0"));
-    if (balanceCents <= 0) return duplicatePatch(a, 0, "already_paid", a.amountCents);
-
-    // Normally the whole payment is owed. If part of the balance was paid
-    // another way while this one was in flight, apply what is owed and send
-    // the rest (with its share of the fee) back.
-    const appliedCents = Math.min(a.baseCents, balanceCents);
-    const excessCents = a.baseCents - appliedCents;
-    const feeKeptCents = excessCents > 0 ? Math.round((a.surchargeCents * appliedCents) / a.baseCents) : a.surchargeCents;
-    const feeReturnedCents = a.surchargeCents - feeKeptCents;
-
-    if (feeKeptCents > 0) {
-      await tx.insert(crmInvoiceLineItems).values({
-        invoiceId: invoice.id,
-        description: a.method === "ach" ? "Bank transfer convenience fee" : "Card payment convenience fee (3%)",
-        lineType: "part",
-        quantity: "1",
-        unitPrice: dollars(feeKeptCents),
-        lineTotal: dollars(feeKeptCents),
-        sortOrder: 999,
-      });
-    }
-    const newBalanceCents = balanceCents - appliedCents;
-    const fullyPaid = newBalanceCents <= 0;
-    await tx
-      .update(crmInvoices)
-      .set({
-        status: fullyPaid ? "paid" : "partial",
-        ...(feeKeptCents > 0
-          ? {
-              subtotal: dollars(toCents(invoice.subtotal) + feeKeptCents),
-              total: dollars(toCents(invoice.total) + feeKeptCents),
-            }
-          : {}),
-        amountPaid: dollars(toCents(invoice.amountPaid) + appliedCents + feeKeptCents),
-        balanceDue: dollars(Math.max(0, newBalanceCents)),
-        paidAt: fullyPaid ? now : invoice.paidAt,
-        paymentMethod: a.method === "ach" ? "bank_transfer" : "credit_card",
-        paymentReference: a.providerPaymentIntentId || confirmationCode(a.id),
-        updatedAt: now,
-      })
-      .where(eq(crmInvoices.id, invoice.id));
-    await tx.insert(crmPayments).values({
-      invoiceId: invoice.id,
-      provider: "stripe",
-      amount: dollars(appliedCents + feeKeptCents),
-      status: "completed",
-      providerPaymentId: a.providerPaymentIntentId,
-      notes: `Online ${a.method === "ach" ? "bank transfer" : "card payment"} ${confirmationCode(a.id)}`,
-    });
-
-    if (excessCents > 0) return duplicatePatch(a, appliedCents, "overpaid", excessCents + feeReturnedCents);
-    return { ...clean, appliedCents };
+    return applyToInvoiceRow(tx, a, invoice, now);
   }
 
   if (a.targetType === "quote_deposit") {
     const [quote] = await tx.select().from(crmQuotes).where(eq(crmQuotes.id, a.targetId)).for("update");
     if (!quote) return duplicatePatch(a, 0, "target_missing", a.amountCents);
     if (quote.depositPaidAt) return duplicatePatch(a, 0, "already_paid", a.amountCents);
+    // Proposal Builder quotes get ONE invoice for the whole job; the deposit
+    // is its first stage (see applyDepositToProgressInvoice).
+    if (isProgressQuote(quote)) return applyDepositToProgressInvoice(tx, a, quote, now);
 
     const selectedOption = a.meta?.selectedOption || null;
     // Signature was captured before payment; the deposit is what accepts it.
@@ -1009,8 +1120,23 @@ async function noticeContext(a: PaymentAttempt): Promise<NoticeContext> {
       if (payer.token) pageUrl = `https://${publicHost()}/sign/${payer.token}`;
     }
   }
+  // A job billed in stages: say what is still to come, so "you're all set"
+  // is never read as "the whole job is paid".
+  let moreToCome: string | null = null;
+  let progress = plan.progress || null;
+  if (!progress && a.targetType === "quote_deposit") {
+    const invoice = await findProgressInvoiceForQuote(a.targetId).catch(() => null);
+    progress = invoice ? await getInvoiceProgress(invoice).catch(() => null) : null;
+  }
+  if (progress && progress.remainingCents > 0) {
+    moreToCome =
+      progress.dueNowCents > 0
+        ? `${centsToMoney(progress.remainingCents)} of the job price is still to be paid, and ${centsToMoney(progress.dueNowCents)} of that is due now.`
+        : `${centsToMoney(progress.remainingCents)} of the job price is still to be paid. It is not due yet; we'll let you know when the next payment is due.`;
+  }
   return {
     label: a.meta?.label || plan.label,
+    moreToCome,
     customerName,
     customerEmail,
     pageUrl,
@@ -1090,6 +1216,9 @@ async function runTargetFollowUps(a: PaymentAttempt): Promise<void> {
         : a.surchargeCents;
     const paidDollars = dollars((a.appliedCents || 0) + feeKeptCents);
     autoSyncPayment(invoice.id, paidDollars).catch(() => {});
+    // A progress invoice whose first stage is now covered: its quote shows
+    // the deposit as received.
+    if (invoice.progressBilling) await syncQuoteDepositFromInvoice(invoice.id).catch(() => {});
 
     if (invoice.status === "paid") {
       const { fireAutomationForCustomer } = await import("../services/automationEngine");
@@ -1130,7 +1259,14 @@ async function runTargetFollowUps(a: PaymentAttempt): Promise<void> {
     if (quote.depositInvoiceId) {
       const { autoSyncInvoice, autoSyncPayment } = await import("../services/quickbooksService");
       autoSyncInvoice(quote.depositInvoiceId).catch(() => {});
-      autoSyncPayment(quote.depositInvoiceId, dollars(a.amountCents)).catch(() => {});
+      // On a progress invoice only what counted is on the books (an extra
+      // part, if any, was refunded with its share of the fee).
+      const feeKeptCents =
+        a.duplicateReason === "overpaid" && a.baseCents > 0
+          ? Math.round((a.surchargeCents * (a.appliedCents || 0)) / a.baseCents)
+          : a.surchargeCents;
+      const keptCents = isProgressQuote(quote) ? (a.appliedCents || 0) + feeKeptCents : a.amountCents;
+      if (keptCents > 0) autoSyncPayment(quote.depositInvoiceId, dollars(keptCents)).catch(() => {});
     }
   }
 }
@@ -1340,6 +1476,7 @@ function blocked(code: NonNullable<PayCheckoutReply["code"]>, status: PayStatus,
  * place a checkout is created.
  */
 export async function issueCheckout(input: IssueInput): Promise<PayCheckoutReply & { httpStatus: number }> {
+  input = { ...input, ...(await resolveTarget(input.kind, input.targetId)) };
   const { kind, targetId, method } = input;
   const status = () => getPayStatus(kind, targetId, { selectedOption: input.selectedOption });
 
@@ -1540,6 +1677,7 @@ export async function confirmPayment(
   targetId: string,
   opts: { sessionId?: string | null; selectedOption?: string | null; includeLegacy?: boolean } = {},
 ): Promise<PayStatus> {
+  ({ kind, targetId } = await resolveTarget(kind, targetId));
   let unsure = false;
   try {
     if (opts.includeLegacy) {

@@ -172,9 +172,11 @@ export function PaymentLinkButton({
           <DialogHeader>
             <DialogTitle>Customer payment page</DialogTitle>
             <DialogDescription>
-              {isQuote
-                ? "The customer signs and pays the deposit on this page."
-                : "The customer pays this invoice on this page."}{" "}
+              {view?.status.progress?.dueLabel
+                ? `The customer pays what is due now (${view.status.progress.dueLabel}) on this page, not the whole job.`
+                : isQuote
+                  ? "The customer signs and pays the deposit on this page."
+                  : "The customer pays this invoice on this page."}{" "}
               It can only be paid once, so it is safe to send again.
             </DialogDescription>
           </DialogHeader>

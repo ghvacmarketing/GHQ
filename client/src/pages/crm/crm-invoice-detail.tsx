@@ -87,7 +87,8 @@ import { useToast } from "@/hooks/use-toast";
 import { format } from "date-fns";
 import type { CrmUser, CrmCustomer, CrmJob, CrmInvoice, CrmInvoiceLineItem, CrmInvoiceStatus, CrmPayment, InvoiceEmailLog } from "@shared/schema";
 import { PaymentLinkButton } from "@/components/stripe-payment-link-button";
-import { StaffPaymentStatus, isRecordDeclined, recordInvoicePayment } from "@/components/payments/staff-payment";
+import { StaffPaymentStatus, isRecordDeclined, recordInvoicePayment, staffPayKey, useStaffPayment } from "@/components/payments/staff-payment";
+import { InvoiceStages } from "@/components/payments/invoice-stages";
 import RichTextEditor, { RichTextDisplay } from "@/components/rich-text-editor";
 
 type InvoiceDetailWithItems = CrmInvoice & {
@@ -154,6 +155,10 @@ export default function CrmInvoiceDetail() {
     enabled: !!invoiceId && !!currentUser,
   });
 
+  // A job billed in stages: its schedule (shared with the Payment schedule card).
+  const { data: staffPay } = useStaffPayment("invoice", invoiceId, { enabled: !!invoice?.progressBilling });
+  const stageProgress = invoice?.progressBilling ? staffPay?.status.progress || null : null;
+
   const { data: emailLogs = [], isLoading: emailLogsLoading } = useQuery<InvoiceEmailLog[]>({
     queryKey: ["/api/crm/invoices", invoiceId, "email-logs"],
     queryFn: async () => {
@@ -171,7 +176,9 @@ export default function CrmInvoiceDetail() {
   }, [authLoading, currentUser, navigate]);
 
   useEffect(() => {
-    if (invoice && showPaymentDialog) {
+    // A job billed in stages gets its amount once, when the dialog opens
+    // (openPaymentDialog), so a refresh never overwrites what was typed.
+    if (invoice && showPaymentDialog && !invoice.progressBilling) {
       setPaymentAmount(invoice.balanceDue || "0");
     }
   }, [invoice, showPaymentDialog]);
@@ -209,6 +216,7 @@ export default function CrmInvoiceDetail() {
       queryClient.invalidateQueries({ queryKey: ["/api/crm/invoices", invoiceId] });
       queryClient.invalidateQueries({ queryKey: ["/api/crm/invoices"] });
       queryClient.invalidateQueries({ queryKey: ["/api/crm/dashboard/analytics"] });
+      queryClient.invalidateQueries({ queryKey: staffPayKey("invoice", invoiceId) as unknown as unknown[] });
       toast({ title: "Payment recorded", description: `Payment of ${formatCurrency(parseFloat(paymentAmount))} recorded.` });
       setShowPaymentDialog(false);
       setPaymentAmount("");
@@ -246,16 +254,41 @@ export default function CrmInvoiceDetail() {
   };
 
   const handleRecordPayment = () => {
-    const amount = parseFloat(invoice?.total || "0");
+    // A job billed in stages is paid a part at a time: record what was received.
+    const staged = !!invoice?.progressBilling;
+    const amount = staged ? parseFloat(paymentAmount.replace(/[$,\s]/g, "")) : parseFloat(invoice?.total || "0");
     if (isNaN(amount) || amount <= 0) {
-      toast({ title: "Error", description: "Invoice has no valid amount.", variant: "destructive" });
+      toast(
+        staged
+          ? { title: "Enter the amount received", description: "Type the amount the customer paid.", variant: "destructive" }
+          : { title: "Error", description: "Invoice has no valid amount.", variant: "destructive" },
+      );
       return;
     }
+    const stillOwed = parseFloat(invoice?.balanceDue || "0");
+    if (staged && amount > stillOwed + 0.005) {
+      toast({
+        title: "That is more than is owed",
+        description: `This job has ${formatCurrency(stillOwed)} left to pay.`,
+        variant: "destructive",
+      });
+      return;
+    }
+    setPaymentAmount(amount.toFixed(2));
     payMutation.mutate({
       amountPaid: amount.toFixed(2),
       paymentMethod: paymentMethod,
       paymentReference: paymentNotes || undefined,
     });
+  };
+
+  const openPaymentDialog = () => {
+    if (invoice?.progressBilling) {
+      // Start from what is due now; with nothing requested, from what is left.
+      const dueNow = stageProgress && stageProgress.dueNowCents > 0 ? stageProgress.dueNowCents / 100 : parseFloat(invoice.balanceDue || "0");
+      setPaymentAmount(dueNow.toFixed(2));
+    }
+    setShowPaymentDialog(true);
   };
 
   const deleteMutation = useMutation({
@@ -777,7 +810,7 @@ export default function CrmInvoiceDetail() {
               {!isVoid && !isPaid && (
                 <Button
                   size="sm"
-                  onClick={() => setShowPaymentDialog(true)}
+                  onClick={openPaymentDialog}
                   className="bg-green-600 hover:bg-green-700 text-white"
                   data-testid="button-record-payment"
                 >
@@ -850,6 +883,21 @@ export default function CrmInvoiceDetail() {
             </div>
           </div>
         </div>
+
+        {/* One invoice for the whole job, collected in stages */}
+        {invoice.progressBilling && !isVoid && (
+          <InvoiceStages
+            invoiceId={invoice.id}
+            refreshKeys={[["/api/crm/invoices", invoiceId], ["/api/crm/invoices"]]}
+            projectHref={invoice.projectId ? `/crm/projects/${invoice.projectId}` : null}
+            quoteHref={invoice.quoteId ? `/crm/quotes/${invoice.quoteId}` : null}
+            onSend={() => {
+              setSendEmailRecipient(invoice.customer?.email || "");
+              setSendPhoneRecipient(invoice.customer?.phone || "");
+              setShowSendEmailDialog(true);
+            }}
+          />
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <Card>
@@ -1387,15 +1435,37 @@ export default function CrmInvoiceDetail() {
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <Label htmlFor="paymentAmount">Amount</Label>
-              <Input
-                id="paymentAmount"
-                type="text"
-                value={formatCurrency(parseFloat(invoice.total || "0"))}
-                readOnly
-                className="bg-slate-50 cursor-not-allowed"
-                data-testid="input-payment-amount"
-              />
+              <Label htmlFor="paymentAmount">{invoice.progressBilling ? "Amount received" : "Amount"}</Label>
+              {invoice.progressBilling ? (
+                <>
+                  <Input
+                    id="paymentAmount"
+                    type="text"
+                    inputMode="decimal"
+                    value={paymentAmount}
+                    onChange={(e) => setPaymentAmount(e.target.value)}
+                    className="tabular-nums"
+                    data-testid="input-payment-amount"
+                  />
+                  <p className="text-xs text-slate-500" data-testid="text-payment-amount-help">
+                    {stageProgress
+                      ? stageProgress.dueNowCents > 0
+                        ? `Due now: ${formatCurrency(stageProgress.dueNowCents / 100)}${stageProgress.dueLabel ? ` (${stageProgress.dueLabel})` : ""}. `
+                        : "Nothing is due right now. "
+                      : ""}
+                    {formatCurrency(parseFloat(invoice.balanceDue || "0"))} is left on this job. Record the amount you received; it fills the stages in order.
+                  </p>
+                </>
+              ) : (
+                <Input
+                  id="paymentAmount"
+                  type="text"
+                  value={formatCurrency(parseFloat(invoice.total || "0"))}
+                  readOnly
+                  className="bg-slate-50 cursor-not-allowed"
+                  data-testid="input-payment-amount"
+                />
+              )}
             </div>
             <div className="space-y-2">
               <Label htmlFor="paymentMethod">Payment Method</Label>

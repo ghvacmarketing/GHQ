@@ -1875,6 +1875,16 @@ export default function CrmQuoteDetail() {
       queryClient.invalidateQueries({ queryKey: ["/api/crm/invoices"] });
       queryClient.invalidateQueries({ queryKey: ["/api/crm/work-orders"] });
       queryClient.invalidateQueries({ queryKey: ["/api/crm/dashboard/analytics"] });
+      // Proposal Builder quotes have ONE invoice for the whole job (made when
+      // the quote was accepted). Open it instead of making another.
+      if (data.existing && data.invoice?.id) {
+        toast({
+          title: "This quote already has its invoice",
+          description: `Invoice ${data.invoice.invoiceNumber || ""} covers the whole job. Payments are collected on it in stages.`,
+        });
+        navigate(`/crm/invoices/${data.invoice.id}`);
+        return;
+      }
       toast({ 
         title: "Invoice created!", 
         description: `Invoice ${data.invoice?.invoiceNumber || ''} has been created from this quote.`
@@ -3014,7 +3024,20 @@ export default function CrmQuoteDetail() {
                   </Button>
                 </>
               )}
-              {status === "accepted" && (
+              {/* Proposal Builder quotes already have their one invoice (made
+                  when the quote was accepted): open it instead of making another. */}
+              {status === "accepted" && (quote as any).progressInvoice?.id && (
+                <Button
+                  onClick={() => navigate(`/crm/invoices/${(quote as any).progressInvoice.id}`)}
+                  size="sm"
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                  data-testid="button-open-invoice"
+                >
+                  <Receipt className="h-4 w-4 mr-2" />
+                  Open Invoice
+                </Button>
+              )}
+              {status === "accepted" && !(quote as any).progressInvoice?.id && (
                 <Button
                   onClick={handleCreateInvoice}
                   size="sm"

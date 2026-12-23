@@ -20305,6 +20305,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "Only accepted quotes can be converted to invoices" });
       }
 
+      // A Proposal Builder quote has ONE invoice for the whole job, with a
+      // payment schedule. Hand that one back instead of making a second.
+      {
+        const progressMod = await import("./payments/progress");
+        const progressInvoice =
+          (await progressMod.findProgressInvoiceForQuote(quote.id)) ||
+          (await progressMod.ensureProgressInvoiceForAcceptedQuote(quote.id, (await user)?.id || null))?.invoice ||
+          null;
+        if (progressInvoice) {
+          const progressLineItems = await db
+            .select()
+            .from(crmInvoiceLineItems)
+            .where(eq(crmInvoiceLineItems.invoiceId, progressInvoice.id));
+          return res.status(200).json({
+            invoice: { ...progressInvoice, lineItems: progressLineItems },
+            existing: true,
+            message: "This quote already has its invoice. Payments are collected on it in stages.",
+          });
+        }
+      }
+
       // Determine workOrderId - use provided, fall back to quote's, or require selection
       let workOrderIdToUse = providedWorkOrderId || quote.workOrderId;
 
@@ -20805,6 +20826,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       const paidAmount = parseFloat(amountPaid);
+      // A job billed in stages is paid a part at a time, so the amount has to
+      // be the amount received: never more than the job still owes.
+      if (invoice.progressBilling) {
+        const stillOwed = parseFloat(invoice.balanceDue || invoice.total || "0");
+        if (paidAmount > stillOwed + 0.005) {
+          const owedText = stillOwed.toLocaleString("en-US", { style: "currency", currency: "USD" });
+          return res.status(400).json({
+            code: "more_than_owed",
+            message: `This job is billed in stages and has ${owedText} left to pay. Open the invoice and record the amount you received.`,
+          });
+        }
+      }
       // Read and update under a row lock, so an online payment landing at the
       // same moment is never overwritten.
       const recorded = await db.transaction(async (tx) => {
@@ -20838,6 +20871,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Sync invoice and payment to QuickBooks
       autoSyncInvoice(updatedInvoice.id);
       autoSyncPayment(updatedInvoice.id, paidAmount.toFixed(2));
+      if (updatedInvoice.progressBilling) {
+        import("./payments/progress")
+          .then((m) => m.syncQuoteDepositFromInvoice(updatedInvoice.id))
+          .catch(() => {});
+      }
       if (newStatus === "paid") {
         fireAutomationForCustomer("invoice.paid", updatedInvoice.customerId, { type: "invoice", id: updatedInvoice.id }, { "invoice.total": Number(updatedInvoice.total) || 0 });
       }
@@ -21583,7 +21621,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const balanceDue = parseFloat(invoice.balanceDue || invoice.total || "0");
         const total = parseFloat(invoice.total || "0");
         const isPaid = invoice.status === "paid" || balanceDue <= 0;
-        const smsAmount = isPaid ? total : balanceDue;
+        // A job billed in stages asks only for what has been requested.
+        let smsAmount = isPaid ? total : balanceDue;
+        if (!isPaid && (invoice as any).progressBilling) {
+          const stageProgress = await (await import("./payments/progress")).getProgressByInvoiceId(invoice.id).catch(() => null);
+          if (stageProgress && stageProgress.dueNowCents > 0) smsAmount = stageProgress.dueNowCents / 100;
+        }
         
         smsResult = await sendInvoiceSms({
           customerId: invoice.customerId || "",
@@ -22276,9 +22319,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
         ORDER BY created_at DESC LIMIT 1
       `);
       const depositInvoice = depQuery.rows[0] || null;
+      // Proposal Builder quotes: the one invoice for the whole job (made at
+      // acceptance, collected in stages), so the page can link straight to it.
+      const progressInvoiceRow = await (await import("./payments/progress")).findProgressInvoiceForQuote(req.params.id).catch(() => null);
+      const progressInvoice = progressInvoiceRow
+        ? { id: progressInvoiceRow.id, invoiceNumber: progressInvoiceRow.invoiceNumber, status: progressInvoiceRow.status }
+        : null;
       
       return res.json({
         ...quote,
+        progressInvoice,
         lineItems,
         customer,
         workOrder,
@@ -23762,6 +23812,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Sold: stored total flips from best-option to the chosen option
       await recomputeQuoteStoredTotals(req.params.id).catch(() => {});
 
+      // Proposal Builder quotes: the job gets its project and its ONE invoice
+      // (with a payment schedule) the moment it is accepted. Never throws.
+      await (await import("./payments/progress")).ensureProgressInvoiceForAcceptedQuote(updated.id, (await user)?.id || null);
+
       fireAutomationForCustomer("quote.accepted", updated.customerId, { type: "quote", id: updated.id });
 
       await logCrmAudit(
@@ -23906,6 +23960,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         .where(eq(crmQuotes.id, req.params.id))
         .returning();
       await recomputeQuoteStoredTotals(req.params.id).catch(() => {});
+
+      // Proposal Builder quotes: the job gets its project and its ONE invoice
+      // (with a payment schedule) the moment it is accepted. Never throws.
+      await (await import("./payments/progress")).ensureProgressInvoiceForAcceptedQuote(updated.id, (await user)?.id || null);
 
       // Internal office alert — fire-and-forget, never blocks the accept.
       import("./services/quoteApprovalNotify")
@@ -27865,6 +27923,18 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
           ORDER BY created_at DESC LIMIT 1
         `)).rows as any[];
         pubDepCharged = depInv?.amountPaid ?? null;
+        // Proposal Builder quotes have no separate deposit invoice (the
+        // deposit is the first stage of the job's one invoice): read what
+        // was charged from the online payment itself.
+        if (!pubDepCharged) {
+          const [depPay] = (await db.execute(sql`
+            SELECT amount_cents - refunded_cents AS "chargedCents" FROM payment_attempts
+            WHERE target_type = 'quote_deposit' AND target_id = ${quote.id}
+              AND status = 'succeeded' AND applied_cents > 0
+            ORDER BY created_at DESC LIMIT 1
+          `)).rows as any[];
+          if (depPay && Number(depPay.chargedCents) > 0) pubDepCharged = (Number(depPay.chargedCents) / 100).toFixed(2);
+        }
       }
 
       let pubQuoteBilling = "";
@@ -27981,6 +28051,10 @@ Keep it under 100 words. No bullet points - just a flowing summary.`
         .where(eq(crmQuotes.id, quote.id))
         .returning();
       await recomputeQuoteStoredTotals(quote.id).catch(() => {});
+
+      // Proposal Builder quotes: the job gets its project and its ONE invoice
+      // (with a payment schedule) the moment it is accepted. Never throws.
+      await (await import("./payments/progress")).ensureProgressInvoiceForAcceptedQuote(quote.id, null);
 
       // Internal office alert — fire-and-forget, never blocks the signature.
       import("./services/quoteApprovalNotify")

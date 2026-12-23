@@ -1271,9 +1271,36 @@ async function runPaymentAttemptsMigration() {
   }
 }
 
+// Progress invoices: one invoice per accepted Proposal Builder quote, paid
+// in stages. Additive only (one new column, one new table).
+async function runInvoiceStagesMigration() {
+  try {
+    const { db } = await import("./db");
+    const { sql } = await import("drizzle-orm");
+    await db.execute(sql`ALTER TABLE crm_invoices ADD COLUMN IF NOT EXISTS progress_billing BOOLEAN DEFAULT false`);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS crm_invoice_stages (
+        id VARCHAR PRIMARY KEY DEFAULT gen_random_uuid(),
+        invoice_id VARCHAR NOT NULL REFERENCES crm_invoices(id) ON DELETE CASCADE,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        requested_at TIMESTAMP,
+        requested_by_id VARCHAR,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS crm_invoice_stages_invoice_idx ON crm_invoice_stages (invoice_id)`);
+  } catch (err) {
+    console.error("Invoice stages migration error:", err);
+  }
+}
+
 (async () => {
   await runSessionRevocationMigration();
   await runPaymentAttemptsMigration();
+  await runInvoiceStagesMigration();
   // Keeps the payment ledger in step with Stripe (open checkouts, bank
   // transfers clearing, refunds owed) even if a webhook never arrives.
   try {

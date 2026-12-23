@@ -100,6 +100,13 @@ export function staffPayBlock(status: PayStatus): { title: string; description: 
     case "off":
       return { title: "Online payments are off", description: ONLINE_PAYMENTS_OFF_STAFF_MESSAGE };
     case "unavailable":
+      // A job billed in stages with no stage requested: nothing to collect yet.
+      if (status.progress && status.progress.remainingCents > 0 && status.progress.dueNowCents <= 0) {
+        return {
+          title: "Nothing is due yet",
+          description: "No stage has been requested on this invoice. Open the invoice in the CRM and use Request payment on the stage you want to collect.",
+        };
+      }
       return { title: "Can't take an online payment", description: status.message || "Nothing is due online for this." };
     default:
       return null;
@@ -293,6 +300,13 @@ function attemptLine(a: PayAttemptView): { text: string; pill: string } {
   }
 }
 
+/** A job billed in stages: the most recent online payment that counted. */
+function lastStagePaymentSentence(status: PayStatus): string | null {
+  const p = status.progress ? status.lastPayment : null;
+  if (!p) return null;
+  return `Last online payment: ${centsToMoney(netPaidCents(p))}${p.paidAt ? " " + shortWhen(p.paidAt) : ""} (${paymentMethodLabel(p)}, ${p.confirmation}).`;
+}
+
 function statusSentence(status: PayStatus): string | null {
   const a = status.attempt;
   switch (status.state) {
@@ -309,9 +323,10 @@ function statusSentence(status: PayStatus): string | null {
           }`
         : null;
     case "payable":
-      return status.lastFailure ? "The last online payment did not go through. Nothing was collected." : null;
+      if (status.lastFailure) return "The last online payment did not go through. Nothing was collected.";
+      return lastStagePaymentSentence(status);
     default:
-      return null;
+      return lastStagePaymentSentence(status);
   }
 }
 

@@ -98,6 +98,7 @@ export function usePayment(endpoints: PayEndpoints | null, options: UsePaymentOp
   const sessionIdRef = useRef<string | null>(null);
   const prevStateRef = useRef<PayState | null>(null);
   const announceRef = useRef(false); // announce the first status too (we just came back from checkout)
+  const lastPaymentRef = useRef<string | null>(null); // progress invoices: the stage payment already announced
   const onSettledRef = useRef(onSettled);
   onSettledRef.current = onSettled;
   const optionRef = useRef(selectedOption);
@@ -113,6 +114,22 @@ export function usePayment(endpoints: PayEndpoints | null, options: UsePaymentOp
       const prev = prevStateRef.current;
       const first = prev === null;
       const announce = !first || announceRef.current;
+      // Progress invoice: a stage was paid and the invoice still has later
+      // stages, so the state is not "paid". Say clearly that it went through.
+      const lastPaymentId = next.progress ? next.lastPayment?.id || null : null;
+      const settledForNow = next.state === "unavailable" || next.state === "payable" || next.state === "off";
+      if (lastPaymentId && settledForNow && lastPaymentId !== lastPaymentRef.current && (first ? announceRef.current : true)) {
+        const p = next.lastPayment!;
+        const more = next.progress!.dueNowCents > 0;
+        toast({
+          title: "Payment received",
+          description: `Thank you! ${centsToMoney(netPaidCents(p))} paid. ${more ? "Another payment is due below." : "Nothing else is due right now."}`,
+          duration: 12000,
+        });
+        onSettledRef.current?.(next);
+        announceRef.current = false;
+      }
+      if (settledForNow || next.state === "paid") lastPaymentRef.current = lastPaymentId;
       if (next.state !== prev) {
         if (announce && next.state === "paid" && next.refund && next.paidVia !== "online") {
           // Came back from paying something that was already paid another way.

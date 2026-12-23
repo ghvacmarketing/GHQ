@@ -9,6 +9,11 @@
 //     /api/crm/pay/:kind/:id            status + history + the page to send
 //     /api/crm/pay/:kind/:id/checkout   take a payment on this device
 //     /api/crm/pay/:kind/:id/confirm    re-check with the processor now
+//   Progress invoices (payment schedule on one invoice, office only):
+//     /api/crm/invoices/:id/stages                     read / add a stage
+//     /api/crm/invoices/:id/stages/:stageId            rename, re-amount, remove
+//     /api/crm/invoices/:id/stages/:stageId/request    ask the customer for it
+//     /api/crm/invoices/:id/stages/:stageId/unrequest  take the request back
 //   E-sign deposits live with the other signing routes (server/esign-routes.ts).
 //
 // There is no route that returns a reusable link, and none that marks
@@ -20,7 +25,16 @@ import { db } from "../db";
 import { crmInvoices, crmQuotes, type PaymentTargetType } from "@shared/schema";
 import type { PaymentMethod } from "@shared/payment-fees";
 import type { PayCheckoutReply } from "@shared/payment-status";
-import { getCurrentCrmUser, requireCrmTechOrAbove } from "../crm-auth";
+import { getCurrentCrmUser, requireCrmSalesOrAbove, requireCrmTechOrAbove } from "../crm-auth";
+import {
+  addStage,
+  cancelStageRequest,
+  deleteStage,
+  getProgressByInvoiceId,
+  requestStage,
+  StageError,
+  updateStage,
+} from "./progress";
 import {
   confirmPayment,
   getPayStatus,
@@ -37,6 +51,7 @@ const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? 
 
 function fail(res: Response, err: any, what: string) {
   if (err instanceof PayError) return res.status(err.httpStatus).json({ code: err.code, error: err.message });
+  if (err instanceof StageError) return res.status(err.httpStatus).json({ code: err.code, error: err.message });
   console.error(`[payments] ${what} failed:`, err);
   return res.status(500).json({ code: "error", error: "Something went wrong on our side. You have not been charged." });
 }
@@ -324,6 +339,71 @@ router.post("/api/crm/pay/:kind/:id/checkout", requireCrmTechOrAbove, async (req
     );
   } catch (err) {
     fail(res, err, "staff checkout");
+  }
+});
+
+// ── Progress invoices: the payment schedule ─────────────────────────────
+// Reading is open to anyone who can see the invoice; changing the schedule
+// or asking for a stage is an office action.
+
+router.get("/api/crm/invoices/:id/stages", requireCrmTechOrAbove, async (req, res) => {
+  try {
+    res.json({ progress: await getProgressByInvoiceId(req.params.id) });
+  } catch (err) {
+    fail(res, err, "payment schedule");
+  }
+});
+
+router.post("/api/crm/invoices/:id/stages", requireCrmSalesOrAbove, async (req, res) => {
+  try {
+    const progress = await addStage(req.params.id, {
+      name: typeof req.body?.name === "string" ? req.body.name : "",
+      amount: req.body?.amount,
+      percent: req.body?.percent,
+    });
+    res.status(201).json({ progress });
+  } catch (err) {
+    fail(res, err, "add payment stage");
+  }
+});
+
+router.patch("/api/crm/invoices/:id/stages/:stageId", requireCrmSalesOrAbove, async (req, res) => {
+  try {
+    const progress = await updateStage(req.params.id, req.params.stageId, {
+      name: typeof req.body?.name === "string" ? req.body.name : undefined,
+      amount: req.body?.amount,
+      percent: req.body?.percent,
+    });
+    res.json({ progress });
+  } catch (err) {
+    fail(res, err, "change payment stage");
+  }
+});
+
+router.delete("/api/crm/invoices/:id/stages/:stageId", requireCrmSalesOrAbove, async (req, res) => {
+  try {
+    res.json({ progress: await deleteStage(req.params.id, req.params.stageId) });
+  } catch (err) {
+    fail(res, err, "remove payment stage");
+  }
+});
+
+router.post("/api/crm/invoices/:id/stages/:stageId/request", requireCrmSalesOrAbove, async (req, res) => {
+  try {
+    const user = await getCurrentCrmUser(req);
+    const [invoice] = await db.select().from(crmInvoices).where(eq(crmInvoices.id, req.params.id)).limit(1);
+    if (invoice) await ensureInvoiceToken(invoice);
+    res.json({ progress: await requestStage(req.params.id, req.params.stageId, user?.id || null) });
+  } catch (err) {
+    fail(res, err, "request payment stage");
+  }
+});
+
+router.post("/api/crm/invoices/:id/stages/:stageId/unrequest", requireCrmSalesOrAbove, async (req, res) => {
+  try {
+    res.json({ progress: await cancelStageRequest(req.params.id, req.params.stageId) });
+  } catch (err) {
+    fail(res, err, "cancel payment stage request");
   }
 });
 
